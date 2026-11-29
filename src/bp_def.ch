@@ -354,6 +354,21 @@
 #define HC_ENTER_ZIP    4       /* the archive opens IN the panel (S47)     */
 #define HC_ENTER_SCRIPTS ",EXE,COM,BAT,CMD,PS1,PSM1,PY,PYW,JS,JSE,VBS,VBE,WSF,WSH,MSI,REG,CPL,SCR,HTA,"
 
+/* ---- S143: extensions that are TEXT by convention ------------------------
+ * A file with one of these extensions opens in the TEXT viewer / editor even
+ * when a byte in it would make HcIsBinaryText() call it binary (a printer dump
+ * that starts with ESC, a report with a form feed...). Only a NUL byte still
+ * turns it down, because that is what a UTF-16 or a packed file looks like.
+ * Lowercase, one blank around every name. Keep it in step with HC_ENTER_SCRIPTS
+ * (a .BAT is a script AND text) and with the languages of HcLangOf(). */
+#define HC_TEXT_EXTS   " txt ini cfg log lst asc nfo diz csv tsv tab md markdown " + ;
+                       "json xml yml yaml toml html htm css scss less sass " + ;
+                       "js mjs ts jsx tsx sql prg ch hb h c cc cpp cxx hpp hh hxx " + ;
+                       "py pyw bat cmd sh ps1 psm1 vbs vbe wsf wsh reg inf url " + ;
+                       "tex rtf srt sub diff patch properties gradle cmake mak mk " + ;
+                       "hbp hbc rc def me prn rpt " + ;
+                       " "
+
 /* ---- Find & Replace of the Harbour Commander editor (S3..S6, S9) --------
  * Three small models travel as ARRAYS so the engine of bp_hc.prg stays pure
  * over ( lines, matcher, options, scope ) and the future Files > Find and

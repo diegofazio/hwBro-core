@@ -368,6 +368,7 @@ FUNCTION BpAutoKeys()
       CASE cK == "F7"     ; n := K_F7
       CASE cK == "F8"     ; n := K_F8
       CASE cK == "F9"     ; n := K_F9
+      CASE cK == "ALT-F1" ; n := K_ALT_F1
       CASE cK == "ALT-F2" ; n := K_ALT_F2
       CASE cK == "ALT-F3" ; n := K_ALT_F3
       CASE cK == "ALT-F4" ; n := K_ALT_F4

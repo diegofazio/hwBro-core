@@ -3380,7 +3380,7 @@ RETURN
  * Both default to "", and with them empty the field behaves EXACTLY as before
  * (the three headless banks pin that: S100/S115). */
 FUNCTION UiLineEdit( nRow, nCol, nLen, cValue, lDigitsOnly, cColor, lUpper, lTabNav, ;
-                    cMask, cAccept, lSelAll, lNoAltClose )
+                    cMask, cAccept, lSelAll, lNoAltClose, lSecret, cSeed )
    LOCAL cBuf, nPos, nKey, cOldCur, lDone := .F., aKey, lCancel := .F.
    LOCAL lInsert := .F., lShift := .F., nSelFrom, nSelTo, nAnchor
    LOCAL aPt, nClip, aRes
@@ -3388,6 +3388,14 @@ FUNCTION UiLineEdit( nRow, nCol, nLen, cValue, lDigitsOnly, cColor, lUpper, lTab
    DEFAULT cColor TO UI_C_INPUT ; DEFAULT lUpper TO .F.
    DEFAULT lTabNav TO .F. ; DEFAULT cMask TO "" ; DEFAULT cAccept TO ""
    DEFAULT lSelAll TO .F. ; DEFAULT lNoAltClose TO .F.
+   /* S3 of odd/tasks/hc-network.md: a SECRET field paints one asterisk per
+    * cell - also while it is being typed - and answers the real value. Default
+    * .F., so every existing caller behaves exactly as before (S100/S115). */
+   DEFAULT lSecret TO .F.
+   /* S3: a SEED is the printable key that opened the field from its screen
+    * ("typing enters the field", the rule of the forms): it is fed through the
+    * SAME editor rule (UiEditKey) so it lands where a key typed inside would. */
+   DEFAULT cSeed TO ""
    IF Len( cMask ) > 0
       /* the separators of the layout are stamped in, and the caret starts on
        * the first EDITABLE cell: a masked field never rests on a separator */
@@ -3412,6 +3420,14 @@ FUNCTION UiLineEdit( nRow, nCol, nLen, cValue, lDigitsOnly, cColor, lUpper, lTab
       nAnchor  := 0
       nPos     := nSelTo
    ENDIF
+   /* S3: the seed is applied with the SAME rule as a keystroke typed inside, so
+    * it cannot land anywhere else (and it collapses the selection) */
+   IF ValType( cSeed ) == "C" .AND. Len( cSeed ) > 0
+      aKey := UiEditKey( cBuf, nPos, Asc( cSeed ), lInsert, lDigitsOnly, lUpper, .F., ;
+                         .F., nSelFrom, nSelTo, nAnchor, cAccept, cMask )
+      cBuf := aKey[ 1 ] ; nPos := aKey[ 2 ] ; lInsert := aKey[ 3 ]
+      nSelFrom := aKey[ 6 ] ; nSelTo := aKey[ 7 ] ; nAnchor := aKey[ 8 ]
+   ENDIF
    cOldCur := SetCursor( 1 )
    s_nUiEditExit := K_ENTER
    /* S100: a chord recorded BEFORE the field opened (while a box that does not
@@ -3426,7 +3442,8 @@ FUNCTION UiLineEdit( nRow, nCol, nLen, cValue, lDigitsOnly, cColor, lUpper, lTab
     * stale: with the block cursor there is no single changed cell to patch any
     * more. In INSERT mode the cell under the cursor is the inverted one and the
     * system caret is hidden, so the two modes LOOK different. */
-   UiEditFieldPaint( nRow, nCol, cBuf, cColor, nPos, lInsert, nSelFrom, nSelTo )
+   UiEditFieldPaint( nRow, nCol, UiEditShow( cBuf, nLen, lSecret ), cColor, nPos, ;
+                     lInsert, nSelFrom, nSelTo )
    DO WHILE ! lDone
       DevPos( nRow, nCol + nPos )
       /* S100: 50 ms instead of a blocking Inkey() so the CLICK and the combos
@@ -3481,7 +3498,8 @@ FUNCTION UiLineEdit( nRow, nCol, nLen, cValue, lDigitsOnly, cColor, lUpper, lTab
             nSelFrom := nPos ; nSelTo := nPos ; nAnchor := nPos
          ENDIF
          SetCursor( iif( lInsert, 0, 1 ) )
-         UiEditFieldPaint( nRow, nCol, cBuf, cColor, nPos, lInsert, nSelFrom, nSelTo )
+         UiEditFieldPaint( nRow, nCol, UiEditShow( cBuf, nLen, lSecret ), cColor, ;
+                           nPos, lInsert, nSelFrom, nSelTo )
          LOOP
       ENDIF
       IF nKey == 0
@@ -3494,7 +3512,8 @@ FUNCTION UiLineEdit( nRow, nCol, nLen, cValue, lDigitsOnly, cColor, lUpper, lTab
             nPos := Max( 0, Min( nLen - 1, aPt[ 2 ] - nCol ) )
             nSelFrom := nPos ; nSelTo := nPos ; nAnchor := nPos
             SetCursor( iif( lInsert, 0, 1 ) )
-            UiEditFieldPaint( nRow, nCol, cBuf, cColor, nPos, lInsert, nSelFrom, nSelTo )
+            UiEditFieldPaint( nRow, nCol, UiEditShow( cBuf, nLen, lSecret ), cColor, ;
+                              nPos, lInsert, nSelFrom, nSelTo )
          ENDIF
          LOOP
       ENDIF
@@ -3524,14 +3543,15 @@ FUNCTION UiLineEdit( nRow, nCol, nLen, cValue, lDigitsOnly, cColor, lUpper, lTab
          /* the caret only lives in the OVERWRITE look: in insert mode the
           * block cell says where we are and the bar would sit on top of it */
          SetCursor( iif( lInsert, 0, 1 ) )
-         UiEditFieldPaint( nRow, nCol, cBuf, cColor, nPos, lInsert, nSelFrom, nSelTo )
+         UiEditFieldPaint( nRow, nCol, UiEditShow( cBuf, nLen, lSecret ), cColor, ;
+                           nPos, lInsert, nSelFrom, nSelTo )
       ENDCASE
    ENDDO
    SetCursor( cOldCur )
    IF lInsert .OR. nSelTo > nSelFrom
       /* leave with the normal look: the caller restores or repaints, and a
        * black block or a highlight left behind would read as text */
-      UiEditFieldPaint( nRow, nCol, cBuf, cColor, nPos, .F. )
+      UiEditFieldPaint( nRow, nCol, UiEditShow( cBuf, nLen, lSecret ), cColor, nPos, .F. )
    ENDIF
    SetColor( UI_C_DESKTOP )
 RETURN iif( lCancel, NIL, RTrim( cBuf ) )
@@ -3542,12 +3562,30 @@ RETURN iif( lCancel, NIL, RTrim( cBuf ) )
 FUNCTION UiEditExit()
 RETURN s_nUiEditExit
 
+/* S3 of odd/tasks/hc-network.md: what a field PAINTS. A secret field paints one
+ * asterisk per cell of the field (never the real value, not even while it is
+ * being typed) and every other field paints its buffer; the caret, the
+ * selection and the returned value keep working on the REAL buffer, so masking
+ * is a paint-only rule. PURE. */
+STATIC FUNCTION UiEditShow( cBuf, nLen, lSecret )
+   LOCAL c
+   IF ValType( lSecret ) == "L" .AND. lSecret
+      /* one asterisk per character TYPED, and blanks after it: painting the
+       * whole width would read as a full field */
+      c := RTrim( cBuf )
+      RETURN Replicate( "*", Min( Len( c ), nLen ) ) + Space( Max( 0, nLen - Len( c ) ) )
+   ENDIF
+RETURN cBuf
+
 /* ---------- modal input with a label ---------- */
 
-FUNCTION UiInput( cPrompt, cValue, nWidth, lSelAll )
+FUNCTION UiInput( cPrompt, cValue, nWidth, lSelAll, lSecret )
    LOCAL nT, nL, nB, nR, cSave, cRes, nW, nMaxW, nTextW
    DEFAULT cValue TO "" ; DEFAULT nWidth TO Max( Len( cPrompt ), 20 )
    DEFAULT lSelAll TO .F.
+   /* S3 of odd/tasks/hc-network.md: the same secret rule as UiLineEdit(), so a
+    * password asked by a simple input is never shown. Off by default. */
+   DEFAULT lSecret TO .F.
    /* the WIDTH of the box has to hold the prompt AND the field: before it
     * only looked at nWidth, so with a long prompt and a short field (e.g. "VISIBLE
     * column number to cut:" with nWidth 4) the text ran out of the frame. */
@@ -3576,7 +3614,7 @@ FUNCTION UiInput( cPrompt, cValue, nWidth, lSelAll )
     * of this program (skill pantallas-de-formulario): grey `UI_C_FIELDBG` is for
     * a field at REST, and this one is the field being typed into */
    cRes := UiLineEdit( nT + 2, nL + 2, Min( nWidth, nW ), cValue, .F., UI_C_LISTSEL, ;
-                       .F., .F., "", "", lSelAll, .T. )
+                       .F., .F., "", "", lSelAll, .T., lSecret )
    /* this box is not a form and has no Alt hot key of its own: the chord that
     * opened it (an accelerator) is dropped here so it cannot close the NEXT
     * field of the screen (the field itself already ignores it, lNoAltClose) */
@@ -3586,11 +3624,67 @@ RETURN cRes
 
 /* ---------- modal list picker ---------- */
 
-FUNCTION UiPick( aItems, cTitle, nStart, nT, nL, nH )
+/* Hot letters of a list (the drive/folder pickers of the file manager).
+ *
+ * A list opened with the OPTIONAL last flag lHot answers a typed letter by
+ * JUMPING to a row, so Alt-F1/Alt-F2 (and Ctrl-D) do not have to be walked
+ * with the arrows to reach a drive. Two PURE rules decide it, so the headless
+ * bank can pin the whole behaviour without a window:
+ *
+ *  - UiPickDriveRow(): the row is a drive root ("C:"), the exact shape
+ *    LinkDrives() answers. A drive letter names ONE row, so pressing it can
+ *    CHOOSE the row instead of only moving the cursor.
+ *  - UiPickLetter(): the row a typed letter jumps to. A row named exactly
+ *    "<letter>:" wins over every other row that starts with that letter (the
+ *    drive the user asked for, even when folders like `Downloads` share the
+ *    first character), and otherwise the first row whose name STARTS with the
+ *    letter, walking from the NEXT one and wrapping, so pressing the same
+ *    letter again cycles among the rows that share it. 0 = nothing matches.
+ *
+ * With lHot = .F. (the default) a printable key does nothing, exactly as the
+ * other callers of UiPick() expect. */
+
+FUNCTION UiPickDriveRow( cItem )
+   IF ValType( cItem ) != "C"
+      RETURN .F.
+   ENDIF
+RETURN Len( cItem ) == 2 .AND. SubStr( cItem, 2, 1 ) == ":"
+
+FUNCTION UiPickLetter( aItems, nSel, cChar )
+   LOCAL cU, i, n, nIdx
+   IF ! HB_ISARRAY( aItems ) .OR. Len( aItems ) < 1
+      RETURN 0
+   ENDIF
+   IF ValType( cChar ) != "C" .OR. Len( cChar ) < 1
+      RETURN 0
+   ENDIF
+   IF ValType( nSel ) != "N" .OR. nSel < 1
+      nSel := 1
+   ENDIF
+   cU := Upper( Left( cChar, 1 ) )
+   n := Len( aItems )
+   /* the drive of that letter, if the list has one */
+   FOR i := 1 TO n
+      IF UiPickDriveRow( aItems[ i ] ) .AND. Upper( Left( aItems[ i ], 1 ) ) == cU
+         RETURN i
+      ENDIF
+   NEXT
+   /* any other row that starts with the letter, from the next one on and
+    * wrapping, so a repeated letter walks the rows that share it */
+   FOR i := 1 TO n
+      nIdx := ( ( nSel + i - 1 ) % n ) + 1
+      IF Upper( Left( aItems[ nIdx ], 1 ) ) == cU
+         RETURN nIdx
+      ENDIF
+   NEXT
+RETURN 0
+
+FUNCTION UiPick( aItems, cTitle, nStart, nT, nL, nH, lHot )
    LOCAL nB, nR, nSel, nKey, i, cSave, nScroll := 1, nMax := 0
-   LOCAL nOldSel, nOldScroll
+   LOCAL nOldSel, nOldScroll, nHit
    LOCAL cOldCur
    DEFAULT cTitle TO "" ; DEFAULT nStart TO 1 ; DEFAULT nT TO -1
+   DEFAULT lHot TO .F.
    DEFAULT nL TO -1 ; DEFAULT nH TO Min( 24, UiRows() - 6 )
    IF Empty( aItems )
       UiMsg( "No items to show.", cTitle )
@@ -3699,6 +3793,19 @@ FUNCTION UiPick( aItems, cTitle, nStart, nT, nL, nH )
          nSel := 1
       CASE nKey == K_END
          nSel := Len( aItems )
+      CASE lHot .AND. nKey >= 33 .AND. nKey <= 126
+         /* the hot letters: a typed letter JUMPS to its row and, when that row
+          * is a drive root, CHOOSES it at once (a drive letter names one row,
+          * so there is nothing left to confirm). Any other row only takes the
+          * cursor; Enter, Space or a double click choose it as always. The
+          * letter and its meaning live in UiPickLetter(). */
+         nHit := UiPickLetter( aItems, nSel, Chr( nKey ) )
+         IF nHit > 0
+            nSel := nHit
+            IF UiPickDriveRow( aItems[ nHit ] )
+               EXIT
+            ENDIF
+         ENDIF
       ENDCASE
       IF nSel < nScroll ; nScroll := nSel ; ENDIF
       IF nSel > nScroll + nH - 1 ; nScroll := nSel - nH + 1 ; ENDIF

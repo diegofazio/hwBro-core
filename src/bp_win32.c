@@ -44,10 +44,21 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
+/* S6 of odd/tasks/hc-network.md: winsock2.h has to come BEFORE windows.h (the
+ * other way round windows.h pulls winsock.h and the two disagree); it is here
+ * for the one thing the network browser needs: the IPv4 of a machine. */
+#include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <knownfolders.h>
+#include <ws2tcpip.h>
+/* S1 of hc-network.md: NetShareEnum and its level-1 record. The three headers are
+ * included one by one because lmshare.h needs lmcons.h first (it says so in its
+ * own header) and this file includes windows.h before everything else. */
+#include <lmcons.h>
+#include <lmshare.h>
+#include <lmapibuf.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +68,12 @@
 #pragma comment( lib, "shell32.lib" )
 #pragma comment( lib, "advapi32.lib" )
 #pragma comment( lib, "ole32.lib" )
+/* S1 of odd/tasks/hc-network.md: WNet* live in mpr.dll and NetShareEnum in
+ * netapi32.dll, the same way the rest of this file asks for its libraries. */
+#pragma comment( lib, "mpr.lib" )
+#pragma comment( lib, "netapi32.lib" )
+/* the name -> IPv4 lookup of the network browser (S6) */
+#pragma comment( lib, "ws2_32.lib" )
 
 #define BP_GRID_COLS   80
 #define BP_GRID_ROWS   25
@@ -1960,4 +1977,706 @@ HB_FUNC( W32PRINTTEXT )
    }
    DeleteDC( hDC );
    hb_retl( 1 );
+}
+
+/* ---------------------------------------------------------------------------
+ * S1 of odd/tasks/hc-network.md: the Windows network (explore it and reach a
+ * share with credentials).
+ *
+ * WHY IT EXISTS (measured, see the Log of that task): hb_vfDirectory() CAN open
+ * a share that is already reachable ("\\\\SERVER\\SHARE\\..." works like any
+ * folder) but it CANNOT list the shares of a server nor the computers of the
+ * LAN, which is what "explore the network" needs. Two Windows APIs answer that
+ * without a console window (a `net view` would flash a black box, the very
+ * reason W32RUNHIDDEN exists):
+ *
+ *   W32NetEnum( cRemote, nDisp, nUsage, nType ) -> text
+ *      The children of ONE node of the network, one line per child:
+ *        "<remote> \t <comment> \t <displayType> \t <usage> \t <type>"
+ *      With cRemote EMPTY it enumerates the CONTEXT scope, the neighbourhood
+ *      Windows itself shows under `Network`. Measured on this machine: it
+ *      answers the computers and the "whole network" container even with the
+ *      Computer Browser service off, which is why the CONTEXT scope is the root
+ *      of the browser (the provider tree, `Microsoft Windows Network`, answered
+ *      NOTHING here).
+ *   W32NetShares( cServer ) -> text
+ *      "network \\t type \\t special \\t comment" per share, from
+ *      NetShareEnum(). This is the API behind `net view \\\\SERVER` and the only
+ *      reliable one: measured, WNetOpenEnum() on a server node answered NOTHING
+ *      on this Windows while NetShareEnum() answered the same list as `net view`
+ *      (`Descargas`, `ADMIN$`, `C$`, `D$`, `IPC$`). The type is masked to its
+ *      low nibble (0 = disk) and `special` is 1 for a hidden share (C$, ADMIN$),
+ *      which is listed ON PURPOSE: it is a reachable resource.
+ *   W32NetUse( cRemote, cUser, cPass ) -> error code
+ *      WNetAddConnection2() with the CURRENT credentials when user and password
+ *      are empty. Measured: 0 = connected, 1219 = another user is already
+ *      connected to that server, 5 / 86 / 1326 = the server wants credentials,
+ *      53 / 64 / 67 = no such server or share. dwFlags = 0, so the connection
+ *      lives for the session and is NOT persisted nor mapped to a drive.
+ *   W32NetUnuse( cRemote ) -> error code
+ *      WNetCancelConnection2() forced; 2250 ("nothing to cancel", measured) is
+ *      normalized to 0.
+ *   W32NetErr() -> the code of the last call above, the pattern of W32ELEVERR.
+ *
+ * S6 added two things on top of S1:
+ *   W32NetStart( nKind, cRemote, nDisp, nUsage, nType, cUser, cPass ) -> 1/0/-1
+ *      Runs the same work in a worker thread so the screen stays alive and can
+ *      paint a counter: 1 = children of cRemote, 2 = its shares, 3 = connect to
+ *      cRemote (with cUser/cPass when given). WITH the address of every SERVER
+ *      node as a sixth field, which is where the IP of the list comes from.
+ *   W32NetDone() / W32NetSteps() / W32NetElapsed() / W32NetText() / W32NetIpRes()
+ *   W32NetReadable() / W32NetStop() / W32NetFree()
+ *      The poll, the result and the cleanup of that job (see BP_NETJOB below).
+ *
+ * TEXT and SCALARS only: an array returned from this extension kills the
+ * process (AGENTS.md trap 34). The password travels as a string and is never
+ * logged nor written anywhere by this layer.
+ * ------------------------------------------------------------------------- */
+
+static DWORD s_dwNetErr = 0;
+
+/* one field of the line protocol: at most BP_NET_FIELD - 1 bytes and with the
+ * tab, CR and LF of a server comment flattened to spaces, so a row cannot be
+ * split in two */
+#define BP_NET_FIELD 400
+
+static void bp_netField( char * szDst, const char * szSrc )
+{
+   int i = 0;
+   char c;
+
+   if( szSrc != NULL )
+   {
+      while( i < BP_NET_FIELD - 1 && szSrc[ i ] != '\0' )
+      {
+         c = szSrc[ i ];
+         szDst[ i ] = ( c == '\t' || c == '\r' || c == '\n' ) ? ' ' : c;
+         i++;
+      }
+   }
+   szDst[ i ] = '\0';
+}
+
+static void bp_netCat( char ** ppOut, HB_SIZE * pnLen, HB_SIZE * pnCap, const char * sz )
+{
+   HB_SIZE nAdd = ( HB_SIZE ) strlen( sz );
+   char *  pNew;
+
+   if( *pnLen + nAdd + 1 > *pnCap )
+   {
+      while( *pnLen + nAdd + 1 > *pnCap )
+         *pnCap *= 2;
+      pNew = ( char * ) realloc( *ppOut, *pnCap );
+      if( pNew == NULL )
+         return;                    /* no memory: the dump keeps what it has */
+      *ppOut = pNew;
+   }
+   memcpy( *ppOut + *pnLen, sz, nAdd );
+   *pnLen += nAdd;
+   ( *ppOut )[ *pnLen ] = '\0';
+}
+
+HB_FUNC( W32NETERR )
+{
+   hb_retnl( ( long ) s_dwNetErr );
+}
+
+/* S6: the IPv4 of a machine, as "192.168.1.5", or "" when the name does not
+ * resolve. It is called from the WORKER of the listing (see BP_NETJOB below), so a
+ * slow name service cannot freeze the screen: the browser paints a counter while
+ * this thinks. A failure is not an error of the listing: the row is painted
+ * without an address.
+ *
+ * The name may come as "\\\\SERVER" or "\\\\SERVER\\SHARE", so the leading
+ * separators and everything after the name are cut first. */
+static void bp_netIp( const char * szName, char * szDst )
+{
+   char          szHost[ 256 ];
+   struct addrinfo hints, * pRes = NULL;
+   struct sockaddr_in * pIn;
+   WSADATA       wsa;
+   int           i = 0, n;
+   unsigned long ul;
+
+   szDst[ 0 ] = '\0';
+   if( szName == NULL )
+      return;
+   while( *szName == '\\' || *szName == '/' )
+      szName++;
+   while( i < ( int ) sizeof( szHost ) - 1 && szName[ i ] != '\0' &&
+          szName[ i ] != '\\' && szName[ i ] != '/' )
+   {
+      szHost[ i ] = szName[ i ];
+      i++;
+   }
+   szHost[ i ] = '\0';
+   if( i == 0 )
+      return;
+
+   /* WSAStartup is reference counted and cheap: the call/cleanup pair keeps this
+    * helper independent of who started the library */
+   if( WSAStartup( MAKEWORD( 2, 2 ), &wsa ) != 0 )
+      return;
+   memset( &hints, 0, sizeof( hints ) );
+   hints.ai_family   = AF_INET;
+   hints.ai_socktype = SOCK_STREAM;
+   n = getaddrinfo( szHost, NULL, &hints, &pRes );
+   if( n == 0 && pRes != NULL )
+   {
+      pIn = ( struct sockaddr_in * ) pRes->ai_addr;
+      ul  = ( unsigned long ) ntohl( pIn->sin_addr.S_un.S_addr );
+      if( ul != 0 )
+         sprintf( szDst, "%lu.%lu.%lu.%lu",
+                  ( ul >> 24 ) & 0xFF, ( ul >> 16 ) & 0xFF,
+                  ( ul >> 8 ) & 0xFF, ul & 0xFF );
+      freeaddrinfo( pRes );
+   }
+   WSACleanup();
+}
+
+/* S1+S6: the whole enum dump, built with the CRT allocator (NOT hb_xgrab): the
+ * async job of S6 runs this in a worker thread and Harbour's allocator is not
+ * shared with it. <plCancel>/<plSteps> are optional (NULL means "no async").
+ * <lIp> asks for the IPv4 of every SERVER node as the sixth field of the line. */
+static void bp_netBuildNodes( const char * szRemote, DWORD dwDisp, DWORD dwUsage, DWORD dwType,
+                              char ** ppOut, DWORD * pdwErr,
+                              volatile LONG * plCancel, volatile LONG * plSteps, int lIp )
+{
+   NETRESOURCEA   nr;
+   HANDLE         hEnum = NULL;
+   DWORD          dwErr, dwCount, dwSize, i;
+   LPNETRESOURCEA pRes;
+   BYTE *         pBuf = NULL;
+   HB_SIZE        nLen = 0, nCap = 1024;
+   char           szField[ BP_NET_FIELD ], szNum[ 64 ], szIp[ 32 ];
+   int            lStop = 0;
+
+   *pdwErr = 0;
+   *ppOut  = ( char * ) malloc( nCap );
+   if( *ppOut == NULL )
+   {
+      *pdwErr = ERROR_NOT_ENOUGH_MEMORY;
+      return;
+   }
+   ( *ppOut )[ 0 ] = '\0';
+
+   memset( &nr, 0, sizeof( nr ) );
+   if( szRemote == NULL || *szRemote == '\0' )
+   {
+      /* the whole network: the CONTEXT scope is what Windows shows under
+       * `Network` (measured: the computers, not the providers) */
+      dwErr = WNetOpenEnumA( RESOURCE_CONTEXT, RESOURCETYPE_ANY, 0, NULL, &hEnum );
+   }
+   else
+   {
+      nr.dwScope       = RESOURCE_GLOBALNET;
+      nr.dwType        = dwType;
+      nr.dwDisplayType = dwDisp;
+      nr.dwUsage       = dwUsage;
+      nr.lpRemoteName  = ( LPSTR ) szRemote;
+      dwErr = WNetOpenEnumA( RESOURCE_GLOBALNET, RESOURCETYPE_ANY,
+                             RESOURCEUSAGE_CONTAINER, &nr, &hEnum );
+   }
+   if( dwErr != NO_ERROR || hEnum == NULL )
+   {
+      *pdwErr = ( dwErr == NO_ERROR ) ? ERROR_INVALID_PARAMETER : dwErr;
+      return;
+   }
+
+   dwSize = 16384;
+   pBuf = ( BYTE * ) malloc( dwSize );
+   if( pBuf == NULL )
+   {
+      WNetCloseEnum( hEnum );
+      *pdwErr = ERROR_NOT_ENOUGH_MEMORY;
+      return;
+   }
+   while( !lStop )
+   {
+      if( plCancel != NULL && *plCancel )
+      {
+         *pdwErr = ERROR_CANCELLED;
+         break;
+      }
+      dwCount = ( DWORD ) -1;
+      dwErr = WNetEnumResourceA( hEnum, &dwCount, pBuf, &dwSize );
+      if( dwErr == ERROR_NO_MORE_ITEMS )
+         break;
+      if( dwErr != NO_ERROR && dwErr != ERROR_MORE_DATA )
+      {
+         *pdwErr = dwErr;
+         break;
+      }
+      if( dwCount != ( DWORD ) -1 )
+      {
+         pRes = ( LPNETRESOURCEA ) pBuf;
+         for( i = 0; i < dwCount && !lStop; i++ )
+         {
+            bp_netField( szField, pRes[ i ].lpRemoteName );
+            bp_netCat( ppOut, &nLen, &nCap, szField );
+            bp_netCat( ppOut, &nLen, &nCap, "\t" );
+            bp_netField( szField, pRes[ i ].lpComment );
+            bp_netCat( ppOut, &nLen, &nCap, szField );
+            sprintf( szNum, "\t%lu\t%ld\t%lu\t",
+                     ( unsigned long ) pRes[ i ].dwDisplayType,
+                     ( long ) pRes[ i ].dwUsage,
+                     ( unsigned long ) pRes[ i ].dwType );
+            bp_netCat( ppOut, &nLen, &nCap, szNum );
+            /* S6: the address of a machine, resolved HERE so the screen never
+             * waits for a name (it waits for the whole listing, with a counter) */
+            szIp[ 0 ] = '\0';
+            if( lIp && pRes[ i ].dwDisplayType == RESOURCEDISPLAYTYPE_SERVER )
+               bp_netIp( pRes[ i ].lpRemoteName, szIp );
+            bp_netCat( ppOut, &nLen, &nCap, szIp );
+            bp_netCat( ppOut, &nLen, &nCap, "\r\n" );
+            if( plSteps != NULL )
+               InterlockedIncrement( ( LONG volatile * ) plSteps );
+            if( plCancel != NULL && *plCancel )
+            {
+               *pdwErr = ERROR_CANCELLED;
+               lStop = 1;
+            }
+         }
+      }
+      if( dwErr != ERROR_MORE_DATA )
+         break;
+      /* the buffer is refilled from the beginning: the size is an IN/OUT */
+      dwSize = 16384;
+   }
+   WNetCloseEnum( hEnum );
+   free( pBuf );
+}
+
+HB_FUNC( W32NETENUM )
+{
+   const char * pszRemote = HB_ISCHAR( 1 ) ? hb_parc( 1 ) : NULL;
+   char *       pOut = NULL;
+   DWORD        dwErr = 0;
+
+   s_dwNetErr = 0;
+   bp_netBuildNodes( pszRemote,
+                     HB_ISNUM( 2 ) ? ( DWORD ) hb_parni( 2 ) : RESOURCEDISPLAYTYPE_SERVER,
+                     HB_ISNUM( 3 ) ? ( DWORD ) hb_parni( 3 ) : RESOURCEUSAGE_CONTAINER,
+                     HB_ISNUM( 4 ) ? ( DWORD ) hb_parni( 4 ) : RESOURCETYPE_ANY,
+                     &pOut, &dwErr, NULL, NULL, 1 );
+   s_dwNetErr = dwErr;
+   if( pOut == NULL )
+   {
+      hb_retc( "" );
+      return;
+   }
+   hb_retc( pOut );
+   free( pOut );
+}
+
+/* one LMSTR (LMSTR is LPWSTR in this build: LMCons.h says so as soon as
+ * _WIN32_WINNT is defined, and netapi32 only exports the W versions) to the ANSI
+ * byte space the rest of this file uses, flattened to one line. A name that does
+ * not fit is cut; a character the ANSI page cannot hold becomes '?'. */
+static void bp_netWide( char * szDst, const WCHAR * pszSrc )
+{
+   char szTmp[ BP_NET_FIELD * 2 ];
+   int i = 0, n;
+
+   szDst[ 0 ] = '\0';
+   if( pszSrc == NULL )
+      return;
+   n = WideCharToMultiByte( CP_ACP, 0, pszSrc, -1, szTmp, BP_NET_FIELD * 2 - 1, NULL, NULL );
+   if( n <= 0 )
+   {
+      /* no conversion: keep the ASCII subset, which is the common case */
+      while( i < BP_NET_FIELD - 1 && pszSrc[ i ] != 0 )
+      {
+         WCHAR w = pszSrc[ i ];
+         szDst[ i ] = ( w > 0 && w < 128 ) ? ( char ) w : '?';
+         i++;
+      }
+      szDst[ i ] = '\0';
+      return;
+   }
+   for( i = 0; i < n - 1 && i < BP_NET_FIELD - 1; i++ )
+   {
+      char c = szTmp[ i ];
+      szDst[ i ] = ( c == '\t' || c == '\r' || c == '\n' ) ? ' ' : c;
+   }
+   szDst[ i ] = '\0';
+}
+
+/* S1+S6: the shares dump. Same allocator rule as bp_netBuildNodes (CRT, because
+ * it can run in the worker thread) and the same optional cancel/steps. */
+static void bp_netBuildShares( const char * szServer, char ** ppOut, DWORD * pdwErr,
+                               volatile LONG * plCancel, volatile LONG * plSteps )
+{
+   WCHAR         szServerW[ MAX_PATH * 2 ];
+   LPBYTE        pBuf = NULL;
+   DWORD         dwRead = 0, dwTotal = 0, dwResume = 0, dwErr, i, dwType;
+   LPSHARE_INFO_1 pInfo;
+   HB_SIZE       nLen = 0, nCap = 1024;
+   char          szField[ BP_NET_FIELD ], szNum[ 64 ];
+   BOOL          lSpecial;
+
+   *pdwErr = 0;
+   *ppOut  = ( char * ) malloc( nCap );
+   if( *ppOut == NULL )
+   {
+      *pdwErr = ERROR_NOT_ENOUGH_MEMORY;
+      return;
+   }
+   ( *ppOut )[ 0 ] = '\0';
+   if( szServer == NULL || *szServer == '\0' )
+   {
+      *pdwErr = ERROR_INVALID_PARAMETER;
+      return;
+   }
+   szServerW[ 0 ] = 0;
+   if( MultiByteToWideChar( CP_ACP, 0, szServer, -1, szServerW,
+                            ( int ) ( sizeof( szServerW ) / sizeof( szServerW[ 0 ] ) ) ) <= 0 )
+   {
+      *pdwErr = ERROR_INVALID_PARAMETER;
+      return;
+   }
+   if( plCancel != NULL && *plCancel )
+   {
+      *pdwErr = ERROR_CANCELLED;
+      return;
+   }
+   /* level 1 is the one that carries the comment and the type. Measured: this is
+    * the API behind `net view \\SERVER` and the only one that lists the shares of
+    * a server on this Windows (WNetOpenEnum answered NOTHING there). */
+   dwErr = NetShareEnum( szServerW, 1, &pBuf, ( DWORD ) -1,
+                         &dwRead, &dwTotal, &dwResume );
+   if( dwErr != 0 && dwErr != ERROR_MORE_DATA )
+   {
+      *pdwErr = dwErr;
+      if( pBuf != NULL )
+         NetApiBufferFree( pBuf );
+      return;
+   }
+
+   pInfo = ( LPSHARE_INFO_1 ) pBuf;
+   for( i = 0; pBuf != NULL && i < dwRead; i++ )
+   {
+      if( plCancel != NULL && *plCancel )
+      {
+         *pdwErr = ERROR_CANCELLED;
+         break;
+      }
+      if( pInfo[ i ].shi1_netname == NULL )
+         continue;
+      dwType   = pInfo[ i ].shi1_type;
+      lSpecial = ( dwType & ( STYPE_SPECIAL | STYPE_TEMPORARY ) ) ? TRUE : FALSE;
+      bp_netWide( szField, pInfo[ i ].shi1_netname );
+      bp_netCat( ppOut, &nLen, &nCap, szField );
+      sprintf( szNum, "\t%lu\t%lu\t", ( unsigned long ) ( dwType & 0x0FFFFFFFUL ),
+               ( unsigned long ) ( lSpecial ? 1 : 0 ) );
+      bp_netCat( ppOut, &nLen, &nCap, szNum );
+      bp_netWide( szField, pInfo[ i ].shi1_remark );
+      bp_netCat( ppOut, &nLen, &nCap, szField );
+      bp_netCat( ppOut, &nLen, &nCap, "\r\n" );
+      if( plSteps != NULL )
+         InterlockedIncrement( ( LONG volatile * ) plSteps );
+   }
+   if( pBuf != NULL )
+      NetApiBufferFree( pBuf );
+}
+
+HB_FUNC( W32NETSHARES )
+{
+   const char * pszServer = HB_ISCHAR( 1 ) ? hb_parc( 1 ) : NULL;
+   char *       pOut = NULL;
+   DWORD        dwErr = 0;
+
+   s_dwNetErr = 0;
+   bp_netBuildShares( pszServer, &pOut, &dwErr, NULL, NULL );
+   s_dwNetErr = dwErr;
+   if( pOut == NULL )
+   {
+      hb_retc( "" );
+      return;
+   }
+   hb_retc( pOut );
+   free( pOut );
+}
+
+HB_FUNC( W32NETUSE )
+{
+   const char * pszRemote = HB_ISCHAR( 1 ) ? hb_parc( 1 ) : NULL;
+   const char * pszUser   = ( HB_ISCHAR( 2 ) && hb_parclen( 2 ) > 0 ) ? hb_parc( 2 ) : NULL;
+   const char * pszPass   = ( HB_ISCHAR( 3 ) && hb_parclen( 3 ) > 0 ) ? hb_parc( 3 ) : NULL;
+   NETRESOURCEA nr;
+   DWORD        dwErr;
+
+   s_dwNetErr = 0;
+   if( pszRemote == NULL || *pszRemote == '\0' )
+   {
+      s_dwNetErr = ERROR_INVALID_PARAMETER;
+      hb_retni( ( int ) s_dwNetErr );
+      return;
+   }
+   memset( &nr, 0, sizeof( nr ) );
+   nr.dwType       = RESOURCETYPE_DISK;
+   nr.lpRemoteName = ( LPSTR ) pszRemote;
+   /* no local name (this is NOT a mapped drive) and dwFlags 0 (the connection
+    * lives for the session: nothing is written to the user profile) */
+   dwErr = WNetAddConnection2A( &nr, pszPass, pszUser, 0 );
+   s_dwNetErr = dwErr;
+   hb_retni( ( int ) dwErr );
+}
+
+HB_FUNC( W32NETUNUSE )
+{
+   const char * pszRemote = HB_ISCHAR( 1 ) ? hb_parc( 1 ) : NULL;
+   DWORD        dwErr;
+
+   s_dwNetErr = 0;
+   if( pszRemote == NULL || *pszRemote == '\0' )
+   {
+      s_dwNetErr = ERROR_INVALID_PARAMETER;
+      hb_retni( ( int ) s_dwNetErr );
+      return;
+   }
+   dwErr = WNetCancelConnection2A( ( LPSTR ) pszRemote, 0, TRUE );
+   /* measured: cancelling something that was not connected answers 2250, which
+    * is not a failure for the caller */
+   if( dwErr == ERROR_NOT_CONNECTED )
+      dwErr = 0;
+   s_dwNetErr = dwErr;
+   hb_retni( ( int ) dwErr );
+}
+
+/* ---------------------------------------------------------------------------
+ * S6 of odd/tasks/hc-network.md: a listing that does not freeze the screen.
+ *
+ * WHY: WNetOpenEnum(), NetShareEnum() and WNetAddConnection2() think for seconds
+ * when a server is asleep, and this build has no threads in Harbour (AGENTS trap
+ * 54), so calling them from the screen leaves the window painted and dead: the
+ * user cannot tell a slow server from a hung program (that is exactly what he
+ * asked about). The work runs in a Win32 worker thread started here and the
+ * screen polls it every 50 ms, painting a counter of seconds and entries.
+ *
+ * RULES (by construction, they are the whole design):
+ *  - the worker touches NO Harbour API (not hb_xgrab, not hb_retc): its text is
+ *    built with malloc/realloc and copied into a Harbour string by W32NETTEXT()
+ *    from the main thread.
+ *  - ONE job at a time: W32NETSTART() answers 0 while one is still running.
+ *  - the result is read only when W32NETDONE() answers 1, and W32NETFREE()
+ *    releases it (handle + strings) once the caller copied what it needs.
+ *  - W32NETSTOP() only raises a flag: it cannot interrupt a blocked API call, so
+ *    the job stops between entries and answers ERROR_CANCELLED.
+ * ------------------------------------------------------------------------- */
+
+typedef struct
+{
+   int            iKind;      /* 1 = children, 2 = shares, 3 = connect          */
+   char *         szRemote;   /* strdup'd by W32NETSTART, freed by W32NETFREE   */
+   char *         szUser;     /* kind 3 only (NULL = the current credentials)   */
+   char *         szPass;
+   DWORD          dwDisp, dwUsage, dwType;
+   char *         szText;     /* the dump of kind 1/2                           */
+   char *         szIp;       /* IPv4 of szRemote ("" when it does not resolve) */
+   DWORD          dwErr;
+   int            iReadable;  /* kind 3: the share can be listed               */
+   volatile LONG  lDone;
+   volatile LONG  lCancel;
+   volatile LONG  lSteps;
+   HANDLE         hThread;
+   DWORD          dwStartMs;
+} BP_NETJOB;
+
+static BP_NETJOB * s_pNetJob = NULL;
+
+/* S6: kind 3 - make the session and then test the share the way the screen used
+ * to do with hb_DirExists(), but through Win32 so the worker never calls the
+ * Harbour RTL. 1219 (another user is already connected) still says whether the
+ * share is readable, which is what the screen needs to decide. */
+static DWORD bp_netConnect( const char * szRemote, const char * szUser, const char * szPass,
+                            int * piReadable )
+{
+   NETRESOURCEA nr;
+   DWORD        dwErr, dwAttr;
+   char         szPath[ MAX_PATH * 2 ];
+   int          i;
+
+   *piReadable = 0;
+   if( szRemote == NULL || *szRemote == '\0' )
+      return ERROR_INVALID_PARAMETER;
+   memset( &nr, 0, sizeof( nr ) );
+   nr.dwType       = RESOURCETYPE_DISK;
+   nr.lpRemoteName = ( LPSTR ) szRemote;
+   /* dwFlags 0: the connection lives for the session, no drive letter and
+    * nothing written to the user profile (S1) */
+   dwErr = WNetAddConnection2A( &nr, szPass, szUser, 0 );
+   if( dwErr == NO_ERROR || dwErr == ERROR_SESSION_CREDENTIAL_CONFLICT )
+   {
+      /* the share root with its separator: GetFileAttributesA walks into a
+       * share only with the last backslash */
+      for( i = 0; i < ( int ) sizeof( szPath ) - 2 && szRemote[ i ] != '\0'; i++ )
+         szPath[ i ] = szRemote[ i ];
+      if( i > 0 && szPath[ i - 1 ] != '\\' )
+         szPath[ i++ ] = '\\';
+      szPath[ i ] = '\0';
+      dwAttr = GetFileAttributesA( szPath );
+      if( dwAttr != INVALID_FILE_ATTRIBUTES && ( dwAttr & FILE_ATTRIBUTE_DIRECTORY ) )
+         *piReadable = 1;
+   }
+   return dwErr;
+}
+
+static DWORD WINAPI bp_netJobMain( LPVOID pParam )
+{
+   BP_NETJOB * j = ( BP_NETJOB * ) pParam;
+   char        szIp[ 32 ];
+
+   if( j->iKind == 2 )
+      bp_netBuildShares( j->szRemote, &j->szText, &j->dwErr, &j->lCancel, &j->lSteps );
+   else if( j->iKind == 3 )
+      j->dwErr = bp_netConnect( j->szRemote, j->szUser, j->szPass, &j->iReadable );
+   else
+      bp_netBuildNodes( j->szRemote, j->dwDisp, j->dwUsage, j->dwType,
+                        &j->szText, &j->dwErr, &j->lCancel, &j->lSteps, 1 );
+
+   /* the address of the machine the level is about, for the breadcrumb (S6) */
+   szIp[ 0 ] = '\0';
+   if( j->szRemote != NULL && *j->szRemote != '\0' )
+      bp_netIp( j->szRemote, szIp );
+   j->szIp = _strdup( szIp );
+
+   InterlockedExchange( &j->lDone, 1 );
+   return 0;
+}
+
+static void bp_netJobRelease( void )
+{
+   if( s_pNetJob == NULL )
+      return;
+   if( s_pNetJob->szRemote != NULL ) free( s_pNetJob->szRemote );
+   if( s_pNetJob->szUser != NULL )   free( s_pNetJob->szUser );
+   if( s_pNetJob->szPass != NULL )   free( s_pNetJob->szPass );
+   if( s_pNetJob->szText != NULL )   free( s_pNetJob->szText );
+   if( s_pNetJob->szIp != NULL )     free( s_pNetJob->szIp );
+   if( s_pNetJob->hThread != NULL )  CloseHandle( s_pNetJob->hThread );
+   free( s_pNetJob );
+   s_pNetJob = NULL;
+}
+
+HB_FUNC( W32NETSTART )
+{
+   BP_NETJOB *  j;
+   const char * pszRem  = HB_ISCHAR( 2 ) ? hb_parc( 2 ) : NULL;
+   const char * pszUser = ( HB_ISCHAR( 6 ) && hb_parclen( 6 ) > 0 ) ? hb_parc( 6 ) : NULL;
+   const char * pszPass = ( HB_ISCHAR( 7 ) && hb_parclen( 7 ) > 0 ) ? hb_parc( 7 ) : NULL;
+
+   if( s_pNetJob != NULL )
+   {
+      if( s_pNetJob->lDone == 0 )
+      {
+         hb_retni( 0 );                 /* one job at a time: still running */
+         return;
+      }
+      bp_netJobRelease();               /* a finished job nobody read */
+   }
+   j = ( BP_NETJOB * ) calloc( 1, sizeof( BP_NETJOB ) );
+   if( j == NULL )
+   {
+      hb_retni( -1 );
+      return;
+   }
+   j->iKind   = HB_ISNUM( 1 ) ? hb_parni( 1 ) : 1;
+   j->szRemote = _strdup( pszRem != NULL ? pszRem : "" );
+   j->szUser   = ( pszUser != NULL ) ? _strdup( pszUser ) : NULL;
+   j->szPass   = ( pszPass != NULL ) ? _strdup( pszPass ) : NULL;
+   j->dwDisp   = HB_ISNUM( 3 ) ? ( DWORD ) hb_parni( 3 ) : RESOURCEDISPLAYTYPE_SERVER;
+   j->dwUsage  = HB_ISNUM( 4 ) ? ( DWORD ) hb_parni( 4 ) : RESOURCEUSAGE_CONTAINER;
+   j->dwType   = HB_ISNUM( 5 ) ? ( DWORD ) hb_parni( 5 ) : RESOURCETYPE_ANY;
+   j->dwStartMs = GetTickCount();
+   if( j->szRemote == NULL || ( pszUser != NULL && j->szUser == NULL ) ||
+       ( pszPass != NULL && j->szPass == NULL ) )
+   {
+      s_pNetJob = j;
+      bp_netJobRelease();
+      hb_retni( -1 );
+      return;
+   }
+   j->hThread = CreateThread( NULL, 0, bp_netJobMain, j, 0, NULL );
+   if( j->hThread == NULL )
+   {
+      s_pNetJob = j;
+      bp_netJobRelease();
+      hb_retni( -1 );
+      return;
+   }
+   s_pNetJob = j;
+   hb_retni( 1 );
+}
+
+HB_FUNC( W32NETDONE )
+{
+   hb_retni( ( s_pNetJob == NULL || s_pNetJob->lDone != 0 ) ? 1 : 0 );
+}
+
+/* S6: entries read so far, for the counter of the screen */
+HB_FUNC( W32NETSTEPS )
+{
+   hb_retnl( ( s_pNetJob != NULL ) ? ( long ) s_pNetJob->lSteps : 0 );
+}
+
+/* S6: milliseconds since the job started, for the counter of the screen */
+HB_FUNC( W32NETELAPSED )
+{
+   if( s_pNetJob == NULL )
+      hb_retnl( 0 );
+   else
+      hb_retnl( ( long ) ( GetTickCount() - s_pNetJob->dwStartMs ) );
+}
+
+/* S6: the dump of the finished job (and, on the way, its error code, so
+ * W32NETERR() answers the job's after this call) */
+HB_FUNC( W32NETTEXT )
+{
+   if( s_pNetJob == NULL )
+   {
+      hb_retc( "" );
+      return;
+   }
+   s_dwNetErr = s_pNetJob->dwErr;
+   hb_retc( ( s_pNetJob->szText != NULL ) ? s_pNetJob->szText : "" );
+}
+
+/* S6: the IPv4 of the machine the job was about ("" when it does not resolve) */
+HB_FUNC( W32NETIPRES )
+{
+   hb_retc( ( s_pNetJob != NULL && s_pNetJob->szIp != NULL ) ? s_pNetJob->szIp : "" );
+}
+
+/* S6: kind 3 - 1 when the share could be listed with the session that is open */
+HB_FUNC( W32NETREADABLE )
+{
+   hb_retni( ( s_pNetJob != NULL ) ? s_pNetJob->iReadable : 0 );
+}
+
+/* S6: ask the running job to stop (it stops between entries: a blocked Win32
+ * call cannot be interrupted) */
+HB_FUNC( W32NETSTOP )
+{
+   if( s_pNetJob != NULL )
+      InterlockedExchange( &s_pNetJob->lCancel, 1 );
+   hb_retni( 1 );
+}
+
+/* S6: release the finished job. A job still running is NOT touched (the screen
+ * always waits for it) and the call answers 0. */
+HB_FUNC( W32NETFREE )
+{
+   if( s_pNetJob == NULL )
+   {
+      hb_retni( 1 );
+      return;
+   }
+   if( s_pNetJob->lDone == 0 )
+   {
+      hb_retni( 0 );
+      return;
+   }
+   bp_netJobRelease();
+   hb_retni( 1 );
 }

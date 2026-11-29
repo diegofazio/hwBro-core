@@ -683,6 +683,62 @@ STATIC s_aHcZip := { {}, {} }
  * (HB_FA_DIRECTORY and the rest) is preserved. */
 #define HC_AT_MASK    ( HB_FA_READONLY + HB_FA_ARCHIVE + HB_FA_HIDDEN + HB_FA_SYSTEM )
 
+/* S1/S2 of odd/tasks/hc-network.md: the NETWORK NEIGHBOURHOOD screen and its
+ * credentials box. The screen keeps a STACK of LEVELS (one record per level,
+ * HC_NL_*), so `Backspace`/`[..]` walks back exactly the way it came in, and the
+ * list is a window of HC_NET_ROWS rows over the rows of the level in force. A
+ * row is a record too (HC_NR_*): a node of the Windows network, a share of a
+ * server, the `..` of the stack or the `Address...` row that asks for a typed
+ * UNC path. */
+#define HC_NET_W        100     /* box width (the 120 canvas gives 100)        */
+#define HC_NET_R_PATH   1       /* breadcrumb of the stack                     */
+#define HC_NET_R_HEAD   2       /* rule under it                               */
+#define HC_NET_FIRST    3       /* first list row                              */
+#define HC_NET_ROWS     17      /* list rows                                   */
+#define HC_NET_LAST     ( HC_NET_FIRST + HC_NET_ROWS - 1 )
+#define HC_NET_R_MSG    20      /* message / help of the level                 */
+#define HC_NET_R_KEY    21      /* the chips                                   */
+#define HC_NET_BOXH     22      /* last painted row + 1                        */
+#define HC_NET_ADDR_W   56      /* field of the Address box                    */
+
+#define HC_NR_LBL       1       /* what the row shows                          */
+#define HC_NR_CMT       2       /* comment of the server / share               */
+#define HC_NR_REMOTE    3       /* \\SERVER or \\SERVER\SHARE                   */
+#define HC_NR_DISP      4       /* RESOURCEDISPLAYTYPE_* of the node           */
+#define HC_NR_USAGE     5       /* RESOURCEUSAGE_* of the node                 */
+#define HC_NR_TYPE      6       /* RESOURCETYPE_* of the node                  */
+#define HC_NR_KIND      7       /* "U" up, "A" address, "N" node, "S" share    */
+#define HC_NR_IP        8       /* IPv4 of a SERVER node ("" when unknown)     */
+
+#define HC_NL_TITLE     1       /* what the breadcrumb adds                    */
+#define HC_NL_REMOTE    2       /* the WNet node ("" = the neighbourhood)      */
+#define HC_NL_DISP      3
+#define HC_NL_USAGE     4
+#define HC_NL_TYPE      5
+#define HC_NL_SHARES    6       /* .T. = this level lists shares of REMOTE     */
+#define HC_NL_SEL       7       /* cursor of this level                        */
+#define HC_NL_TOP       8       /* first visible row of this level             */
+#define HC_NL_ERR       9       /* error of the last load (0 = fine)           */
+#define HC_NL_ASKED    10       /* the credentials box was already offered     */
+#define HC_NL_ROWS     11       /* the rows of the level (array)               */
+
+/* S3: the credentials box: its focus slots, its rows and its width. The rows are
+ * RELATIVE to the top of the box, like the ones of the other dialogs. */
+#define HC_NLGN_USER    1
+#define HC_NLGN_PASS    2
+#define HC_NLGN_ACCEPT  3
+#define HC_NLGN_CANCEL  4
+#define HC_NLG_R_HDR    2
+#define HC_NLG_R_SRV    4
+#define HC_NLG_R_USER   6
+#define HC_NLG_R_PASS   8
+#define HC_NLG_R_MSG    10
+#define HC_NLG_R_BTN    12
+#define HC_NLG_R_HINT   14
+#define HC_NLG_H        15
+#define HC_NLG_W        64
+#define HC_NLG_LBL_W    11      /* `Server:` / `User name:` / `Password:`       */
+
 /* S2/S9 of odd/tasks/commander-link.md: the ONE Commander Link session of this
  * screen (NIL when no panel is linked, see HC_L_*) and the Slave side: its
  * listener, its UDP discovery socket, the port and the directory it serves.
@@ -760,6 +816,16 @@ STATIC s_nHcEditSel  := 0
 STATIC s_cHcMaskSeed := ""
 
 #define HC_MASK_SEED     "*.*"
+
+/* S2 of odd/tasks/hc-network.md: the last address typed in the `Address...` row
+ * and the last user name of the credentials box, in memory for the session only
+ * (nothing goes to disk; the PASSWORD is never kept anywhere). */
+STATIC s_cHcNetLast := ""
+STATIC s_cHcNetUser := ""
+/* S6: the IPv4 the worker resolved for the level that was just read ("" when the
+ * name does not resolve) and the flag of a read the user cancelled with Esc. */
+STATIC s_cHcNetIp := ""
+STATIC s_lHcNetCancel := .F.
 
 #define HC_PANEL_L       1
 #define HC_PANEL_R       2
@@ -1329,7 +1395,7 @@ FUNCTION BpHcScreen()
          lFind := .T.
 
       CASE nKey == K_ESC
-         IF ! Empty( aP[ HC_P_CMD ] ) .OR. s_nHcHist > 0
+         IF Len( aP[ HC_P_CMD ] ) > 0 .OR. s_nHcHist > 0
             /* a non-empty command line is cleared first: Esc only quits from
              * an empty one, as in upstream */
             HcCmdClear( aP )
@@ -1513,8 +1579,10 @@ FUNCTION BpHcScreen()
          ENDIF
 
       CASE nKey == K_ENTER
-         IF ! Empty( aP[ HC_P_CMD ] )
-            /* the command line runs with Enter (upstream starts it in a shell) */
+         IF Len( aP[ HC_P_CMD ] ) > 0
+            /* the command line runs with Enter (upstream starts it in a shell).
+             * The test is Len(): a line holding only blanks is still a line
+             * being typed, not the empty one that acts on the panel. */
             HcRunCmd( aP )
             lFull := .T.
          ELSE
@@ -2145,9 +2213,15 @@ STATIC PROCEDURE HcSortPanel( nId, cSort )
 RETURN
 
 /* the directory of the panel exists; if it does not, walk up until one does
- * (the working directory is the last resort) */
+ * (the working directory is the last resort). S5 of hc-network.md: a UNC path
+ * that STOPPED being reachable keeps its place instead - walking up out of
+ * "\\\\SERVER\\SHARE" would end in the working directory ("\\\\SERVER" and "\\\\" are
+ * not folders this program lists) and the panel would jump to C:\ silently. */
 STATIC FUNCTION HcCheckDir( cDir )
    LOCAL c := cDir, cOld
+   IF HcNetIsUnc( c ) .AND. ! hb_DirExists( c )
+      RETURN HcDirArg( c )
+   ENDIF
    DO WHILE ! Empty( c ) .AND. ! hb_DirExists( c )
       cOld := c
       c := HcParentDir( c )
@@ -2163,7 +2237,9 @@ RETURN c
 /* listing of one directory in the order of the panel: `..` above everything,
  * then the directories by name and then the files in the order of cSort (S2/S3,
  * "NAME" ascending by default). The OS does not report `..` at a drive root, so
- * there is none there. */
+ * there is none there. S5 of hc-network.md: the ROOT of a share always shows its
+ * `[..]` (the row that opens the network browser there) even when the redirector
+ * does not report it. */
 STATIC FUNCTION HcReadDir( cDir, cSort, lDesc )
    LOCAL aOut := {}, aRaw, i, aE
    DEFAULT cSort TO "NAME"
@@ -2185,6 +2261,10 @@ STATIC FUNCTION HcReadDir( cDir, cSort, lDesc )
          AAdd( aOut, HcEntryNew( aE ) )
       ENDIF
    NEXT
+   IF ! Empty( HcNetShareRoot( cDir ) ) .AND. ;
+      AScan( aOut, {| aX | HB_ISARRAY( aX ) .AND. aX[ HC_E_NAME ] == ".." } ) == 0
+      AAdd( aOut, { "..", 0, NIL, "D", .F., NIL } )
+   ENDIF
 RETURN HcSortList( aOut, cSort, lDesc )
 
 /* one entry of the panel record out of one element of hb_vfDirectory():
@@ -3273,6 +3353,17 @@ STATIC PROCEDURE HcChangeDir( aPanel, cName )
          HcZipLeave( nId )
          RETURN
       ENDIF
+      /* S5 of hc-network.md: the ROOT of a share has no folder above it
+       * ("\\\\SERVER\\SHARE\\.." is not a path), so `..` opens the network
+       * browser on that server - the same door the share was reached by. */
+      IF HcNetIsShareRoot( aPanel[ HC_P_DIR ] )
+         nId := iif( Len( aPanel ) >= HC_P_ID .AND. ValType( aPanel[ HC_P_ID ] ) == "N", ;
+                     aPanel[ HC_P_ID ], HcActive() )
+         IF HcNetPick( nId, HcNetServer( aPanel[ HC_P_DIR ] ) )
+            HcDrawScreen()
+         ENDIF
+         RETURN
+      ENDIF
       cFrom := HcDirName( aPanel[ HC_P_DIR ] )
       aPanel[ HC_P_DIR ] := HcParentDir( aPanel[ HC_P_DIR ] )
       HcLoad( aPanel )
@@ -3488,7 +3579,7 @@ RETURN .T.
  * THE PEER (S15: the DRIVES verb) and choosing one NAVIGATES the remote panel; it
  * never unlinks (S14: leaving the link is `Left`/`Right > Disconnect link`). */
 STATIC FUNCTION HcPickDrive( nId )
-   LOCAL aP := HcPanel( nId ), aDrv, aFold, aPick, aPath := {}, n, cErr := ""
+   LOCAL aP := HcPanel( nId ), aDrv, aFold, aPick, aPath := {}, aKind := {}, n, cErr := ""
    LOCAL i
    IF HcLinkPanel( aP )
       aDrv := HcLinkRemoteDrives( @cErr )
@@ -3501,7 +3592,8 @@ STATIC FUNCTION HcPickDrive( nId )
          RETURN .F.
       ENDIF
       n := UiPick( aDrv, iif( nId == HC_PANEL_L, "Choose left drive", ;
-                                                "Choose right drive" ), 1 )
+                                                "Choose right drive" ), 1, ;
+                   NIL, NIL, NIL, .T. )
       IF n < 1 .OR. n > Len( aDrv )
          RETURN .F.
       ENDIF
@@ -3515,33 +3607,49 @@ STATIC FUNCTION HcPickDrive( nId )
     * the Windows folders of the user. Both are plain rows of the same UiPick;
     * the index decides whether a drive root or an absolute folder was chosen.
     * The folders are local paths, so the LINKED branch above does not see them
-    * (its panel walks the peer's tree). */
+    * (its panel walks the peer's tree).
+    * S4 of hc-network.md: the LAST row is `Network...`, which opens the network
+    * browser; it is a facade like the drives, so it is offered even when neither
+    * a drive nor a folder was found. */
    aDrv  := HcDrives()
    aFold := HcKnownFolderLive( HcKnownFolderPaths() )
-   IF Empty( aDrv ) .AND. Empty( aFold )
-      RETURN .F.
-   ENDIF
    aPick := {}
+   aPath := {}
+   aKind := {}
    FOR i := 1 TO Len( aDrv )
       AAdd( aPick, aDrv[ i ] )
+      AAdd( aPath, aDrv[ i ] + "\" )
+      AAdd( aKind, "D" )
    NEXT
    FOR i := 1 TO Len( aFold )
       AAdd( aPick, aFold[ i ][ 1 ] )
       AAdd( aPath, aFold[ i ][ 2 ] )
+      AAdd( aKind, "F" )
    NEXT
-   n := UiPick( aPick, iif( nId == HC_PANEL_L, "Choose left drive or folder", ;
-                                               "Choose right drive or folder" ), 1 )
+   AAdd( aPick, "Network..." )
+   AAdd( aPath, "" )
+   AAdd( aKind, "N" )
+   /* S142: lHot = .T. -> pressing a drive letter ("C") goes to that drive at
+    * once; any other letter jumps the cursor to the row that starts with it */
+   n := UiPick( aPick, iif( nId == HC_PANEL_L, "Choose left drive, folder or network", ;
+                                               "Choose right drive, folder or network" ), 1, ;
+                 NIL, NIL, NIL, .T. )
    IF n < 1 .OR. n > Len( aPick )
       RETURN .F.
    ENDIF
-   IF n <= Len( aDrv )
-      aP[ HC_P_DIR ] := aDrv[ n ] + "\"
-      aP[ HC_P_SEL ] := 1
-      aP[ HC_P_TOP ] := 1
-      HcLoad( aP )
-      RETURN .T.
-   ENDIF
-RETURN HcGoFolder( nId, aPath[ n - Len( aDrv ) ] )
+   DO CASE
+   CASE aKind[ n ] == "N"
+      RETURN HcNetPick( nId, "" )
+   CASE aKind[ n ] == "F"
+      RETURN HcGoFolder( nId, aPath[ n ] )
+   ENDCASE
+   /* a drive root: the listing is reloaded in place, with the cursor on its
+    * first entry (the tree of the panel, if it had one, follows its root) */
+   aP[ HC_P_DIR ] := aPath[ n ]
+   aP[ HC_P_SEL ] := 1
+   aP[ HC_P_TOP ] := 1
+   HcLoad( aP )
+RETURN .T.
 
 /* the drives of this machine: ONE implementation in bp_link.prg (LinkDrives()),
  * shared with the DRIVES verb of the Slave, through the bridge of the module so
@@ -3660,34 +3768,41 @@ FUNCTION HcGoFolder( nId, cPath )
    HcLoad( aP )
 RETURN .T.
 
-/* S4: Ctrl-D: the five folders of the ACTIVE panel in their own list. Refused
- * on a linked panel for the same reason as HcGoFolder(). */
+/* S4: Ctrl-D: the five folders of the ACTIVE panel in their own list, plus the
+ * `Network...` row (hc-network.md). Refused on a linked panel for the same reason
+ * as HcGoFolder(). */
 STATIC FUNCTION HcGoToPick( nId )
-   LOCAL aLive, aLbl := {}, aPath := {}, i, n
+   LOCAL aLive, aLbl := {}, aPath := {}, aKind := {}, i, n
    IF HcLinkPanel( HcPanel( nId ) )
       UiErr( "Commander Link: the remote panel is read-only, that action is not available.", ;
              BP_APPNAME )
       RETURN .F.
    ENDIF
    aLive := HcKnownFolderLive( HcKnownFolderPaths() )
-   IF Empty( aLive )
-      UiMsg( "This machine does not have the Windows folders of the user.", "Go to folder" )
-      RETURN .F.
-   ENDIF
    FOR i := 1 TO Len( aLive )
       AAdd( aLbl,  aLive[ i ][ 1 ] )
       AAdd( aPath, aLive[ i ][ 2 ] )
+      AAdd( aKind, "F" )
    NEXT
-   n := UiPick( aLbl, "Go to folder", 1 )
-   IF n < 1 .OR. n > Len( aPath )
+   AAdd( aLbl, "Network..." )
+   AAdd( aPath, "" )
+   AAdd( aKind, "N" )
+   /* S142: the same hot letters as the drive picker: a letter jumps to the
+    * folder that starts with it (there is no drive row here) */
+   n := UiPick( aLbl, "Go to folder", 1, NIL, NIL, NIL, .T. )
+   IF n < 1 .OR. n > Len( aLbl )
       RETURN .F.
+   ENDIF
+   IF aKind[ n ] == "N"
+      RETURN HcNetPick( nId, "" )
    ENDIF
 RETURN HcGoFolder( nId, aPath[ n ] )
 
 /* S2: the rows of the `Go to` CASCADE of one panel. Each block carries its own
  * path (a codeblock cannot read the loop variable: by the time it runs the loop
  * is over), and a folder this machine does not have is a "D" row. A linked
- * panel gets no rows at all: its paths would be local. */
+ * panel gets no rows at all: its paths would be local. S4 of hc-network.md adds
+ * the LAST row, `Network...`, with its own hot letter (N was free). */
 STATIC FUNCTION HcMenuGoTo( nId )
    LOCAL aRow, aHot := HcKnownFolderHot(), aSub := {}, i
    IF HcLinkPanel( HcPanel( nId ) )
@@ -3698,6 +3813,7 @@ STATIC FUNCTION HcMenuGoTo( nId )
       AAdd( aSub, { aHot[ i ], "", HcGoToBlock( nId, aRow[ i ][ 2 ] ), ;
                     iif( HcGoToOk( aRow[ i ][ 2 ] ), "", "D" ) } )
    NEXT
+   AAdd( aSub, { "~N~etwork...", "", HcGoToNetBlock( nId ), "" } )
 RETURN aSub
 
 /* the action of one cascade row; the parameters are LOCALS of this call, so
@@ -3712,15 +3828,1304 @@ FUNCTION HcGoToOk( cPath )
    ENDIF
 RETURN hb_DirExists( cPath )
 
-/* S2: the flag of the `Go to` row itself: dimmed on a linked panel and when
- * this machine has none of the five folders. */
+/* S2: the flag of the `Go to` row itself: dimmed ONLY on a linked panel. It is
+ * no longer dimmed when this machine has none of the five folders: since
+ * hc-network.md the cascade also carries `Network...`, so the row is reachable
+ * and has to say so. */
 STATIC FUNCTION HcGoToFlag( nId )
-   LOCAL aLive
    IF HcLinkPanel( HcPanel( nId ) )
       RETURN "D"
    ENDIF
-   aLive := HcKnownFolderLive( HcKnownFolderPaths() )
-RETURN iif( Empty( aLive ), "D", "" )
+RETURN ""
+
+/* =====================================================================
+ *  S1..S5 of odd/tasks/hc-network.md: THE WINDOWS NETWORK
+ *
+ *  The Harbour Commander reaches the shared resources of the LAN from
+ *  `Alt-F1`/`Alt-F2`, from `Ctrl-D` and from `Left`/`Right > Go to`. A panel
+ *  only ever receives a REAL path - the root of a share, "\\\\SERVER\\SHARE\\" -
+ *  so everything that already works on a folder works there too (arrows,
+ *  marks, F3/F4, F5..F8, Compare, zip, the tree). What no panel can list is the
+ *  way DOWN to a share (the shares of a server and the computers of the LAN are
+ *  not folders), so that half lives in the modal browser below:
+ *
+ *    Network neighbourhood  ->  \\SERVER  ->  \\SERVER\SHARE  ->  the panel
+ *
+ *  The walk is LAZY (one level at a time) and keeps a STACK, so Backspace and
+ *  `[..]` go back exactly where they came from. The credentials box opens by
+ *  itself when the server answers "access denied", and F6 (`Connect as...`)
+ *  asks for it on purpose: that is the only way to change the user when Windows
+ *  already has a session open with another one (the 1219 conflict).
+ *
+ *  PURE helpers first (the headless bank pins them), then the two screens. The
+ *  native side lives in bp_win32.c and answers TEXT (an array out of that
+ *  extension kills the process: AGENTS trap 34).
+ * ===================================================================== */
+
+/* ---- the pure part: paths, addresses and errors ---------------------- */
+
+/* S2: .T. when the path is a UNC one ("\\\\SERVER\\SHARE..."). Both separators
+ * count: Windows accepts `//SERVER/SHARE` and the box lets it be typed. PURE. */
+FUNCTION HcNetIsUnc( cPath )
+   IF ValType( cPath ) != "C"
+      RETURN .F.
+   ENDIF
+RETURN Left( StrTran( AllTrim( cPath ), "/", "\" ), 2 ) == "\\"
+
+/* S2: the server of a UNC path: "\\\\SERVER\\SHARE\\x" -> "\\\\SERVER", and "" for
+ * anything that is not UNC or has no server. PURE (no disk). */
+FUNCTION HcNetServer( cPath )
+   LOCAL c, a
+   IF ! HcNetIsUnc( cPath )
+      RETURN ""
+   ENDIF
+   c := StrTran( AllTrim( cPath ), "/", "\" )
+   a := hb_ATokens( SubStr( c, 3 ), "\" )
+   IF Len( a ) < 1 .OR. Empty( a[ 1 ] )
+      RETURN ""
+   ENDIF
+RETURN "\\" + a[ 1 ]
+
+/* S2: the root of the share a path belongs to:
+ * "\\\\SERVER\\SHARE\\a\\b" -> "\\\\SERVER\\SHARE\\", and "" when the path is UNC
+ * but has no share yet ("\\\\SERVER"). PURE, purely textual. */
+FUNCTION HcNetShareRoot( cPath )
+   LOCAL c, a
+   IF ! HcNetIsUnc( cPath )
+      RETURN ""
+   ENDIF
+   c := StrTran( AllTrim( cPath ), "/", "\" )
+   a := hb_ATokens( SubStr( c, 3 ), "\" )
+   IF Len( a ) < 2 .OR. Empty( a[ 1 ] ) .OR. Empty( a[ 2 ] )
+      RETURN ""
+   ENDIF
+RETURN "\\" + a[ 1 ] + "\" + a[ 2 ] + "\"
+
+/* S2: .T. when the path IS the root of a share ("\\\\SERVER\\SHARE\\" and nothing
+ * more). That is the one place where `..` has no real parent - "\\\\SERVER\\SHARE\\.."
+ * is not a path - so HcChangeDir() opens the browser there instead of climbing.
+ * PURE. */
+FUNCTION HcNetIsShareRoot( cPath )
+   LOCAL cRoot := HcNetShareRoot( cPath ), c
+   IF Empty( cRoot )
+      RETURN .F.
+   ENDIF
+   c := StrTran( AllTrim( cPath ), "/", "\" )
+   IF ! ( Right( c, 1 ) == "\" )
+      c += "\"
+   ENDIF
+RETURN Upper( c ) == Upper( cRoot )
+
+/* S2: one typed address -> { lOk, cServer, cShare, cRest }. Accepts
+ * "\\\\SERVER", "\\\\SERVER\\SHARE" and "\\\\SERVER\\SHARE\\sub\\dir" with either
+ * separator; refuses anything that is not UNC, an empty server and a "." or ".."
+ * component. PURE (it never touches the disk, so the caller can validate before
+ * asking Windows anything). */
+FUNCTION HcNetAddr( cText )
+   LOCAL c, a, aOut := {}, cServer := "", cShare := "", cRest := "", i, cPart
+   IF ValType( cText ) != "C"
+      RETURN { .F., "", "", "" }
+   ENDIF
+   c := AllTrim( StrTran( cText, "/", "\" ) )
+   IF Left( c, 2 ) != "\\"
+      RETURN { .F., "", "", "" }
+   ENDIF
+   a := hb_ATokens( SubStr( c, 3 ), "\" )
+   FOR i := 1 TO Len( a )
+      cPart := a[ i ]
+      IF Empty( cPart )
+         LOOP                          /* a doubled separator leaves no level */
+      ENDIF
+      IF cPart == "." .OR. cPart == ".."
+         RETURN { .F., "", "", "" }
+      ENDIF
+      AAdd( aOut, cPart )
+   NEXT
+   IF Len( aOut ) < 1 .OR. Empty( aOut[ 1 ] )
+      RETURN { .F., "", "", "" }
+   ENDIF
+   cServer := "\\" + aOut[ 1 ]
+   IF Len( aOut ) >= 2
+      cShare := aOut[ 2 ]
+      FOR i := 3 TO Len( aOut )
+         cRest += iif( Empty( cRest ), "", "\" ) + aOut[ i ]
+      NEXT
+   ENDIF
+RETURN { .T., cServer, cShare, cRest }
+
+/* S3: what a Win32 error of the network means for the caller:
+ *   "OK"       no error (0)
+ *   "CRED"     the server wants credentials (access denied, bad password...)
+ *   "CONFLICT" another user is already connected to that server (1219)
+ *   "MISSING"  the server or the share is not there / unreachable
+ *   "OTHER"    anything else
+ * The codes are the ones MEASURED on this machine (see the task log): 5, 86 and
+ * 1326 want credentials; 1219 is the conflict; 53, 64, 67, 59, 1222, 1231 and
+ * 1232 are "not there". PURE. */
+FUNCTION HcNetErrKind( nErr )
+   IF ValType( nErr ) != "N" .OR. nErr == 0
+      RETURN "OK"
+   ENDIF
+   DO CASE
+   CASE Int( nErr ) == 1219
+      RETURN "CONFLICT"
+   CASE Int( nErr ) == 5 .OR. Int( nErr ) == 86 .OR. Int( nErr ) == 1326 .OR. ;
+        Int( nErr ) == 1327 .OR. Int( nErr ) == 1385 .OR. Int( nErr ) == 1909
+      RETURN "CRED"
+   CASE Int( nErr ) == 53 .OR. Int( nErr ) == 64 .OR. Int( nErr ) == 67 .OR. ;
+        Int( nErr ) == 59 .OR. Int( nErr ) == 1222 .OR. Int( nErr ) == 1231 .OR. ;
+        Int( nErr ) == 1232
+      RETURN "MISSING"
+   ENDCASE
+RETURN "OTHER"
+
+/* S3: the sentence of that error for the message row of the box. The UI of this
+ * program is English, like the original (AGENTS.md section 6). PURE. */
+FUNCTION HcNetErrText( nErr )
+   IF ValType( nErr ) != "N" .OR. nErr == 0
+      RETURN ""
+   ENDIF
+   DO CASE
+   CASE Int( nErr ) == 5
+      RETURN "Access denied: the server did not accept the current user."
+   CASE Int( nErr ) == 86
+      RETURN "The password is not correct."
+   CASE Int( nErr ) == 1326 .OR. Int( nErr ) == 1327 .OR. Int( nErr ) == 1385
+      RETURN "The user name or password is not correct."
+   CASE Int( nErr ) == 1909
+      RETURN "The account is locked out."
+   CASE Int( nErr ) == 1219
+      RETURN "Another user is already connected to that server."
+   CASE Int( nErr ) == 53 .OR. Int( nErr ) == 64
+      RETURN "The server is not available."
+   CASE Int( nErr ) == 67
+      RETURN "The shared resource does not exist."
+   CASE Int( nErr ) == 59 .OR. Int( nErr ) == 1222 .OR. Int( nErr ) == 1231 .OR. ;
+        Int( nErr ) == 1232
+      RETURN "There is no network connection right now."
+   ENDCASE
+RETURN "Network error " + LTrim( Str( Int( nErr ) ) ) + "."
+
+/* S2: what ENTER does with a node of the neighbourhood. A SERVER (display type 2)
+ * lists its SHARES (NetShareEnum); any other container - a workgroup, a provider,
+ * "the whole network" - is walked as one more node. PURE. */
+FUNCTION HcNetNodeKind( nDisp )
+   IF ValType( nDisp ) == "N" .AND. Int( nDisp ) == 2
+      RETURN "SERV"
+   ENDIF
+RETURN "NODE"
+
+/* S2: the 4-cell tag of a row, in plain ASCII (Chr() can drop a high byte in this
+ * environment: AGENTS trap 47). PURE. */
+FUNCTION HcNetMarker( cKind, nDisp )
+   DO CASE
+   CASE cKind == "U"
+      RETURN "[..]"
+   CASE cKind == "A"
+      RETURN "[  ]"
+   CASE cKind == "S"
+      RETURN "[SH]"
+   CASE cKind == "N" .AND. ValType( nDisp ) == "N" .AND. Int( nDisp ) == 2
+      RETURN "[PC]"
+   ENDCASE
+RETURN "[+]"
+
+/* S2/S6: one painted row of the list: the tag, the name, the ADDRESS of the
+ * machine (a fixed 15-cell column, so the addresses of a list line up) and, after
+ * it, the comment of the server/share cut to what is left. The name is cut LAST
+ * (if the row is narrow) because the name is what the row IS. PURE. */
+FUNCTION HcNetRowText( aRow, nW )
+   LOCAL cMark, cName, cCmt, cIp, nNameW, nIpW, c
+   IF ! HB_ISARRAY( aRow ) .OR. Len( aRow ) < HC_NR_KIND
+      RETURN ""
+   ENDIF
+   nW := Max( 20, iif( ValType( nW ) == "N", Int( nW ), 60 ) )
+   cMark := HcNetMarker( aRow[ HC_NR_KIND ], aRow[ HC_NR_DISP ] )
+   cName := iif( ValType( aRow[ HC_NR_LBL ] ) == "C", aRow[ HC_NR_LBL ], "" )
+   cCmt  := iif( ValType( aRow[ HC_NR_CMT ] ) == "C", aRow[ HC_NR_CMT ], "" )
+   cIp   := iif( Len( aRow ) >= HC_NR_IP .AND. ValType( aRow[ HC_NR_IP ] ) == "C", ;
+                 aRow[ HC_NR_IP ], "" )
+   nIpW   := 15
+   nNameW := Max( 8, nW - 40 )
+   c := PadR( cMark + " " + Left( cName, nNameW - 5 ), nNameW ) + " " + ;
+        PadR( Left( cIp, nIpW ), nIpW ) + " " + ;
+        Left( cCmt, Max( 0, nW - nNameW - nIpW - 2 ) )
+RETURN PadR( Left( c, nW ), nW )
+
+/* S6: what the wait row names as the thing being read: the remote name of the
+ * level, or "the network" for the neighbourhood. PURE. */
+FUNCTION HcNetWaitWhat( aLev )
+   IF HB_ISARRAY( aLev ) .AND. Len( aLev ) >= HC_NL_REMOTE .AND. ;
+      ValType( aLev[ HC_NL_REMOTE ] ) == "C" .AND. ! Empty( aLev[ HC_NL_REMOTE ] )
+      RETURN aLev[ HC_NL_REMOTE ]
+   ENDIF
+RETURN "the network"
+
+/* S6: the text of the wait row: WHAT is being read, how many seconds it has been
+ * waiting and how many entries have arrived, so a slow server never looks like a
+ * hung program. A small ASCII spinner (Chr() of a high byte can be dropped here,
+ * AGENTS trap 47) turns while it waits. PURE, so the headless bank pins it. */
+FUNCTION HcNetBusyText( cWhat, nSteps, nMs, lCancel )
+   LOCAL nSec, cSpin
+   IF ValType( cWhat ) != "C" .OR. Empty( cWhat )
+      cWhat := "the network"
+   ENDIF
+   nSteps := iif( ValType( nSteps ) == "N", Max( 0, Int( nSteps ) ), 0 )
+   nMs    := iif( ValType( nMs ) == "N", Max( 0, Int( nMs ) ), 0 )
+   nSec   := Int( nMs / 1000 )
+   cSpin  := SubStr( "|/-" + Chr( 92 ), ( Int( nMs / 200 ) % 4 ) + 1, 1 )
+   IF lCancel == .T.
+      RETURN cSpin + " Cancelling... " + LTrim( Str( nSec ) ) + " s"
+   ENDIF
+   RETURN cSpin + " Waiting for " + cWhat + "...   " + LTrim( Str( nSec ) ) + " s" + ;
+          iif( nSteps > 0, "   (" + LTrim( Str( nSteps ) ) + " read)", "" )
+
+/* S2: the breadcrumb of the stack, "Network > \\SERVER" (the level titles joined
+ * with a separator). The caller cuts it to the box. PURE. */
+FUNCTION HcNetPathText( aStack )
+   LOCAL c := "", i
+   IF ! HB_ISARRAY( aStack )
+      RETURN ""
+   ENDIF
+   FOR i := 1 TO Len( aStack )
+      IF HB_ISARRAY( aStack[ i ] ) .AND. ValType( aStack[ i ][ HC_NL_TITLE ] ) == "C"
+         c += iif( Empty( c ), "", "  >  " ) + aStack[ i ][ HC_NL_TITLE ]
+      ENDIF
+   NEXT
+RETURN c
+
+/* S2: the scroll window of the list, the same rule the panels and the pickers
+ * use: the cursor always stays visible and the window never runs past the end.
+ * PURE. */
+FUNCTION HcNetScroll( nSel, nTop, nCount, nRows )
+   nSel   := iif( ValType( nSel ) == "N", Int( nSel ), 1 )
+   nTop   := Max( 1, iif( ValType( nTop ) == "N", Int( nTop ), 1 ) )
+   nCount := iif( ValType( nCount ) == "N", Int( nCount ), 0 )
+   nRows  := Max( 1, iif( ValType( nRows ) == "N", Int( nRows ), 1 ) )
+   IF nSel < nTop
+      nTop := nSel
+   ENDIF
+   IF nSel > nTop + nRows - 1
+      nTop := nSel - nRows + 1
+   ENDIF
+   IF nTop > Max( 1, nCount - nRows + 1 )
+      nTop := Max( 1, nCount - nRows + 1 )
+   ENDIF
+RETURN Max( 1, nTop )
+
+/* S2: the dump of W32NetEnum as rows. Each line is
+ * "remote \t comment \t displayType \t usage \t type \t ip" (the sixth field is
+ * the address of a machine and comes from S6; a dump without it - the contract of
+ * S1 - still parses, the row just has no address); a line with no remote name
+ * is the "whole network" container of the CONTEXT scope, which IS the root level
+ * already (showing it would open the same list again), so it is dropped. PURE. */
+FUNCTION HcNetParseNodes( cText )
+   LOCAL a := {}, aLine, aF, cRemote, cCmt, cIp, i
+   IF ValType( cText ) != "C"
+      RETURN a
+   ENDIF
+   aLine := hb_ATokens( cText, Chr( 10 ) )
+   FOR i := 1 TO Len( aLine )
+      /* the third argument keeps the EMPTY fields: a server with no comment (or a
+       * share with no comment) is the common case and, without it, that whole
+       * row disappears */
+      aF := hb_ATokens( StrTran( aLine[ i ], Chr( 13 ), "" ), Chr( 9 ), .F. )
+      IF Len( aF ) < 5
+         LOOP
+      ENDIF
+      cRemote := aF[ 1 ]
+      cCmt    := aF[ 2 ]
+      cIp     := iif( Len( aF ) >= 6, aF[ 6 ], "" )
+      IF Empty( cRemote )
+         LOOP
+      ENDIF
+      AAdd( a, { cRemote, cCmt, cRemote, Val( aF[ 3 ] ), Val( aF[ 4 ] ), ;
+                 Val( aF[ 5 ] ), "N", cIp } )
+   NEXT
+RETURN a
+
+/* S2: the dump of W32NetShares as rows: only DISK shares (type 0), with the hidden
+ * ones included on purpose (C$, ADMIN$: `special` = 1), because they are reachable
+ * resources. PURE: <cServer> only builds the remote name. */
+FUNCTION HcNetParseShares( cText, cServer )
+   LOCAL a := {}, aLine, aF, cName, i
+   IF ValType( cText ) != "C" .OR. ValType( cServer ) != "C"
+      RETURN a
+   ENDIF
+   aLine := hb_ATokens( cText, Chr( 10 ) )
+   FOR i := 1 TO Len( aLine )
+      /* empty fields kept, like in HcNetParseNodes: the comment of a share is
+       * usually empty and dropping the row would hide the share */
+      aF := hb_ATokens( StrTran( aLine[ i ], Chr( 13 ), "" ), Chr( 9 ), .F. )
+      IF Len( aF ) < 4
+         LOOP
+      ENDIF
+      cName := aF[ 1 ]
+      IF Empty( cName ) .OR. Val( aF[ 2 ] ) != 0      /* only disk shares */
+         LOOP
+      ENDIF
+      /* a share has no address of its own: slot HC_NR_IP stays empty */
+      AAdd( a, { cName, aF[ 4 ], cServer + "\" + cName, 0, 0, Val( aF[ 2 ] ), "S", "" } )
+   NEXT
+RETURN a
+
+/* ---- the levels of the walk ---------------------------------------- */
+
+/* S2: the root level: the network neighbourhood (the CONTEXT scope of Windows). */
+STATIC FUNCTION HcNetRootLevel()
+RETURN { "Network", "", 0, 0, 0, .F., 1, 1, 0, .F., {} }
+
+/* S2: the level of the SHARES of one server. */
+STATIC FUNCTION HcNetShareLevel( cServer )
+RETURN { cServer, cServer, 2, 0, 0, .T., 1, 1, 0, .F., {} }
+
+/* S2: the level of the CHILDREN of one node of the neighbourhood. */
+STATIC FUNCTION HcNetNodeLevel( aRow )
+RETURN { aRow[ HC_NR_LBL ], aRow[ HC_NR_REMOTE ], aRow[ HC_NR_DISP ], ;
+         aRow[ HC_NR_USAGE ], aRow[ HC_NR_TYPE ], .F., 1, 1, 0, .F., {} }
+
+/* S2: the `[..]` row of the stack (a level below the root has one). */
+STATIC FUNCTION HcNetUpRow()
+RETURN { "..", "", "", 0, 0, 0, "U" }
+
+/* S2: the `Address...` row, always the last one of the list: it asks for a typed
+ * UNC path, which is the way to a resource the neighbourhood does not show. */
+STATIC FUNCTION HcNetAddrRow()
+RETURN { "Address...", "", "", 0, 0, 0, "A" }
+
+/* S2: the rows the list shows for one level: the `[..]` (only below the root), the
+ * rows of the level and the `Address...` row. PURE. */
+FUNCTION HcNetView( aLev, lHasUp )
+   LOCAL a := {}, i
+   IF ! HB_ISARRAY( aLev ) .OR. Len( aLev ) < HC_NL_ROWS
+      RETURN { HcNetAddrRow() }
+   ENDIF
+   IF ValType( lHasUp ) == "L" .AND. lHasUp
+      AAdd( a, HcNetUpRow() )
+   ENDIF
+   IF HB_ISARRAY( aLev[ HC_NL_ROWS ] )
+      FOR i := 1 TO Len( aLev[ HC_NL_ROWS ] )
+         AAdd( a, aLev[ HC_NL_ROWS ][ i ] )
+      NEXT
+   ENDIF
+   AAdd( a, HcNetAddrRow() )
+RETURN a
+
+/* ---- the native calls, behind the bridge of the module ------------- */
+
+STATIC FUNCTION HcNetEnumRaw( cRemote, nDisp, nUsage, nType )
+   LOCAL c := ""
+#ifndef BP_HC_STANDALONE
+   c := W32NetEnum( cRemote, nDisp, nUsage, nType )
+#endif
+   IF ValType( c ) != "C"
+      c := ""
+   ENDIF
+RETURN c
+
+STATIC FUNCTION HcNetSharesRaw( cServer )
+   LOCAL c := ""
+#ifndef BP_HC_STANDALONE
+   c := W32NetShares( cServer )
+#endif
+   IF ValType( c ) != "C"
+      c := ""
+   ENDIF
+RETURN c
+
+STATIC FUNCTION HcNetLastErr()
+   LOCAL n := 0
+#ifndef BP_HC_STANDALONE
+   n := W32NetErr()
+#endif
+   IF ValType( n ) != "N"
+      n := 0
+   ENDIF
+RETURN Int( n )
+
+STATIC FUNCTION HcNetUseRaw( cRemote, cUser, cPass )
+   LOCAL n := 0
+#ifndef BP_HC_STANDALONE
+   n := W32NetUse( cRemote, cUser, cPass )
+#endif
+   IF ValType( n ) != "N"
+      n := 0
+   ENDIF
+RETURN Int( n )
+
+STATIC FUNCTION HcNetUnuseRaw( cRemote )
+   LOCAL n := 0
+#ifndef BP_HC_STANDALONE
+   n := W32NetUnuse( cRemote )
+#endif
+   IF ValType( n ) != "N"
+      n := 0
+   ENDIF
+RETURN Int( n )
+
+/* S2: the remote name to CONNECT when a level has to be read: a shares level and a
+ * SERVER node go through the IPC$ session (the classic way of asking a server for
+ * its shares or its children); any other container has no session to open, so it
+ * answers "" and nobody asks for credentials there. PURE. */
+FUNCTION HcNetConnectTarget( aLev )
+   IF ! HB_ISARRAY( aLev ) .OR. Len( aLev ) < HC_NL_SHARES
+      RETURN ""
+   ENDIF
+   IF Empty( aLev[ HC_NL_REMOTE ] )
+      RETURN ""
+   ENDIF
+   IF aLev[ HC_NL_SHARES ] .OR. ( ValType( aLev[ HC_NL_DISP ] ) == "N" .AND. ;
+                                   Int( aLev[ HC_NL_DISP ] ) == 2 )
+      RETURN aLev[ HC_NL_REMOTE ] + "\IPC$"
+   ENDIF
+RETURN ""
+
+/* ---- S6: the worker of the listing -------------------------------- */
+
+/* S6: starts the native job (kind 1 = the children of a node, 2 = the shares of a
+ * server, 3 = connect to a share). .F. answers "there is no worker here" - the
+ * headless bank does not link bp_win32.c - and the caller then does the plain
+ * synchronous call, so the screen behaves exactly as it did before S6. */
+STATIC FUNCTION HcNetJobStart( nKind, cRemote, nDisp, nUsage, nType, cUser, cPass )
+   LOCAL l := .F.
+#ifndef BP_HC_STANDALONE
+   l := ( W32NetStart( nKind, cRemote, nDisp, nUsage, nType, cUser, cPass ) == 1 )
+#endif
+RETURN l
+
+STATIC FUNCTION HcNetJobDone()
+   LOCAL l := .T.
+#ifndef BP_HC_STANDALONE
+   l := ( W32NetDone() != 0 )
+#endif
+RETURN l
+
+/* the dump of the finished job; it also leaves the job's error code where
+ * HcNetLastErr() reads it */
+STATIC FUNCTION HcNetJobText()
+   LOCAL c := ""
+#ifndef BP_HC_STANDALONE
+   c := W32NetText()
+#endif
+   IF ValType( c ) != "C"
+      c := ""
+   ENDIF
+RETURN c
+
+STATIC FUNCTION HcNetJobIp()
+   LOCAL c := ""
+#ifndef BP_HC_STANDALONE
+   c := W32NetIpRes()
+#endif
+   IF ValType( c ) != "C"
+      c := ""
+   ENDIF
+RETURN c
+
+STATIC FUNCTION HcNetJobSteps()
+   LOCAL n := 0
+#ifndef BP_HC_STANDALONE
+   n := W32NetSteps()
+#endif
+   IF ValType( n ) != "N"
+      n := 0
+   ENDIF
+RETURN Int( n )
+
+STATIC FUNCTION HcNetJobMs()
+   LOCAL n := 0
+#ifndef BP_HC_STANDALONE
+   n := W32NetElapsed()
+#endif
+   IF ValType( n ) != "N"
+      n := 0
+   ENDIF
+RETURN Int( n )
+
+STATIC FUNCTION HcNetJobReadable()
+   LOCAL l := .F.
+#ifndef BP_HC_STANDALONE
+   l := ( W32NetReadable() == 1 )
+#endif
+RETURN l
+
+STATIC FUNCTION HcNetJobStop()
+#ifndef BP_HC_STANDALONE
+   W32NetStop()
+#endif
+RETURN NIL
+
+STATIC FUNCTION HcNetJobFree()
+#ifndef BP_HC_STANDALONE
+   W32NetFree()
+#endif
+RETURN NIL
+
+/* S6: reads one level with the native worker and, while it thinks, calls <bWait>
+ * with the text of the counter (the screen paints it). Esc asks the job to stop:
+ * the level keeps its rows and the screen is not touched. Without a worker - the
+ * headless bank - the synchronous call answers exactly what it answered before. */
+STATIC FUNCTION HcNetFetch( aLev, bWait )
+   LOCAL cTxt := "", cWhat, nKey, lCancel := .F.
+
+   s_cHcNetIp     := ""
+   s_lHcNetCancel := .F.
+   IF ! HcNetJobStart( iif( aLev[ HC_NL_SHARES ], 2, 1 ), aLev[ HC_NL_REMOTE ], ;
+                       aLev[ HC_NL_DISP ], aLev[ HC_NL_USAGE ], aLev[ HC_NL_TYPE ], "", "" )
+      cTxt := iif( aLev[ HC_NL_SHARES ], HcNetSharesRaw( aLev[ HC_NL_REMOTE ] ), ;
+                   HcNetEnumRaw( aLev[ HC_NL_REMOTE ], aLev[ HC_NL_DISP ], ;
+                                 aLev[ HC_NL_USAGE ], aLev[ HC_NL_TYPE ] ) )
+      aLev[ HC_NL_ERR ] := HcNetLastErr()
+      RETURN cTxt
+   ENDIF
+   cWhat := HcNetWaitWhat( aLev )
+   DO WHILE ! HcNetJobDone()
+      IF bWait != NIL
+         Eval( bWait, HcNetBusyText( cWhat, HcNetJobSteps(), HcNetJobMs(), lCancel ) )
+      ENDIF
+      nKey := Inkey( 0.05 )
+      IF nKey == K_ESC .AND. ! lCancel
+         HcNetJobStop()
+         lCancel := .T.
+      ENDIF
+   ENDDO
+   cTxt := HcNetJobText()
+   aLev[ HC_NL_ERR ] := HcNetLastErr()
+   s_cHcNetIp := HcNetJobIp()
+   HcNetJobFree()
+   IF aLev[ HC_NL_ERR ] == 1223              /* ERROR_CANCELLED */
+      aLev[ HC_NL_ERR ] := 0
+      s_lHcNetCancel := .T.
+      cTxt := ""
+   ENDIF
+RETURN cTxt
+
+/* S2: reads one level. On a credential error the box is offered ONCE (the level
+ * remembers it, so a wrong password cannot open a loop) and the level is read
+ * again when the connection succeeds. */
+STATIC FUNCTION HcNetLoadLevel( aLev, bWait )
+   LOCAL aRows, cTxt, nErr
+   IF ! HB_ISARRAY( aLev ) .OR. Len( aLev ) < HC_NL_ROWS
+      RETURN {}
+   ENDIF
+   cTxt := HcNetFetch( aLev, bWait )
+   IF s_lHcNetCancel
+      RETURN aLev[ HC_NL_ROWS ]              /* cancelled: the level keeps its rows */
+   ENDIF
+   nErr := aLev[ HC_NL_ERR ]
+   aRows := iif( aLev[ HC_NL_SHARES ], HcNetParseShares( cTxt, aLev[ HC_NL_REMOTE ] ), ;
+                 HcNetParseNodes( cTxt ) )
+   IF nErr != 0 .AND. HcNetErrKind( nErr ) == "CRED" .AND. ;
+      ! aLev[ HC_NL_ASKED ] .AND. ! Empty( HcNetConnectTarget( aLev ) )
+      aLev[ HC_NL_ASKED ] := .T.
+      IF HcNetDialog( aLev[ HC_NL_REMOTE ], HcNetConnectTarget( aLev ) )
+         aLev[ HC_NL_ERR ] := 0
+         cTxt := HcNetFetch( aLev, bWait )
+         aRows := iif( aLev[ HC_NL_SHARES ], HcNetParseShares( cTxt, aLev[ HC_NL_REMOTE ] ), ;
+                       HcNetParseNodes( cTxt ) )
+      ENDIF
+   ENDIF
+   aLev[ HC_NL_ROWS ] := aRows
+   /* S6: the address of the machine this level is about goes in the breadcrumb, so
+    * it is in sight without moving the cursor. Added once, so a refresh keeps it. */
+   IF ! Empty( s_cHcNetIp ) .AND. ValType( aLev[ HC_NL_TITLE ] ) == "C" .AND. ;
+      ! ( "(" + s_cHcNetIp + ")" $ aLev[ HC_NL_TITLE ] )
+      aLev[ HC_NL_TITLE ] := aLev[ HC_NL_TITLE ] + "  (" + s_cHcNetIp + ")"
+   ENDIF
+RETURN aRows
+
+/* S6: connects to a share with the CURRENT credentials or with the ones given,
+ * inside the native worker, so the screen can paint the counter while SMB thinks.
+ * Answers { nErr, lReadable, lCancelled }: the third one means the user pressed
+ * Esc and the caller must leave everything as it was. */
+STATIC FUNCTION HcNetConnect( cRemote, cUser, cPass, bWait )
+   LOCAL nErr := 0, lRead := .F., nKey, lCancel := .F.
+
+#ifndef BP_HC_STANDALONE
+   IF HcNetJobStart( 3, cRemote, 0, 0, 0, cUser, cPass )
+      DO WHILE ! HcNetJobDone()
+         IF bWait != NIL
+            Eval( bWait, HcNetBusyText( cRemote, 0, HcNetJobMs(), lCancel ) )
+         ENDIF
+         nKey := Inkey( 0.05 )
+         IF nKey == K_ESC .AND. ! lCancel
+            HcNetJobStop()
+            lCancel := .T.
+         ENDIF
+      ENDDO
+      HcNetJobText()                     /* leaves the job's code where HcNetLastErr reads it */
+      nErr := HcNetLastErr()
+      lRead := HcNetJobReadable()
+      HcNetJobFree()
+      IF nErr == 1223                    /* ERROR_CANCELLED */
+         nErr := 0
+         lCancel := .T.
+      ENDIF
+   ELSE
+      nErr  := HcNetUseRaw( cRemote, cUser, cPass )
+      lRead := ( nErr == 0 )
+   ENDIF
+#else
+   nErr  := HcNetUseRaw( cRemote, cUser, cPass )
+   lRead := ( nErr == 0 )
+#endif
+RETURN { Int( nErr ), lRead, lCancel }
+
+/* S2/S6: reaches one share with the CURRENT credentials and, when the server
+ * refuses them, with the ones the box asks for. The 1219 conflict (another user is
+ * already connected) is resolved by asking before disconnecting that session, and
+ * it is NOT disconnected when the share is already readable with it. The
+ * connection and the readability test run in the native worker, so the box paints
+ * the counter instead of freezing (S6). */
+STATIC FUNCTION HcNetOpenShare( cShare, cServer, bWait )
+   LOCAL aRes := HcNetConnect( cShare, "", "", bWait )
+   LOCAL nErr := aRes[ 1 ], cUser, cPass
+
+   IF aRes[ 3 ]
+      RETURN .F.                          /* cancelled with Esc: nothing changed */
+   ENDIF
+   IF nErr != 0
+      IF nErr == 1219 .AND. aRes[ 2 ]
+         nErr := 0                        /* already readable with the other user */
+      ELSEIF nErr == 1219
+         IF ! UiConfirm( "Another user is already connected to " + cServer + "." + ;
+                         hb_eol() + "Disconnect it and connect with new credentials?", ;
+                         "Network" )
+            RETURN .F.
+         ENDIF
+         HcNetUnuseRaw( cServer )
+         cUser := ""
+         cPass := ""
+         IF ! HcNetDialog( cServer, cShare, @cUser, @cPass )
+            RETURN .F.
+         ENDIF
+         aRes := HcNetConnect( cShare, cUser, cPass, bWait )
+         nErr := aRes[ 1 ]
+      ELSEIF HcNetErrKind( nErr ) == "CRED"
+         cUser := ""
+         cPass := ""
+         IF ! HcNetDialog( cServer, cShare, @cUser, @cPass )
+            RETURN .F.
+         ENDIF
+         aRes := HcNetConnect( cShare, cUser, cPass, bWait )
+         nErr := aRes[ 1 ]
+      ENDIF
+   ENDIF
+   cUser := ""
+   cPass := ""                            /* the credentials die here: never stored */
+   IF aRes[ 3 ]
+      RETURN .F.                          /* a retry cancelled with Esc */
+   ENDIF
+   IF nErr != 0
+      UiErr( HcNetErrText( nErr ), "Network" )
+      RETURN .F.
+   ENDIF
+   IF ! aRes[ 2 ]
+      UiErr( "The shared resource is not available:" + hb_eol() + cShare, "Network" )
+      RETURN .F.
+   ENDIF
+RETURN .T.
+
+/* ---- the credentials box (S3) -------------------------------------- */
+
+/* S3: the focus ring of the box: 1 User, 2 Password, 3 Accept, 4 Cancel. PURE. */
+FUNCTION HcNetLoginStep( nFoc, nDir )
+   IF ValType( nFoc ) != "N"
+      nFoc := HC_NLGN_USER
+   ENDIF
+   IF ValType( nDir ) != "N" .OR. nDir == 0
+      nDir := 1
+   ENDIF
+   nFoc += nDir
+   IF nFoc > HC_NLGN_CANCEL
+      nFoc := HC_NLGN_USER
+   ENDIF
+   IF nFoc < HC_NLGN_USER
+      nFoc := HC_NLGN_CANCEL
+   ENDIF
+RETURN nFoc
+
+/* S3: the button a key runs, 0 when it runs none. `Alt+A`/`Alt+a` -> 1 (Accept),
+ * `Alt+C`/`Alt+c` -> 2 (Cancel); a bare letter, any other key and anything with
+ * CTRL answers 0 (on a Spanish keyboard AltGr IS Ctrl+Alt, AGENTS trap 38). It is
+ * the same rule as the buttons of the File attributes box (HcAttrBtnHot), PURE so
+ * the headless bank pins it without a window. */
+FUNCTION HcNetLoginHot( nKey, nShift )
+   LOCAL cCh, lAlt, lCtl
+   IF ValType( nKey ) != "N"
+      RETURN 0
+   ENDIF
+   nKey := Int( nKey )
+   IF nKey < 32 .OR. nKey > 126
+      RETURN 0
+   ENDIF
+   cCh := Upper( Chr( nKey ) )
+   lAlt := ( ValType( nShift ) == "N" .AND. hb_bitAnd( Int( nShift ), HB_GTI_KBD_ALT ) != 0 )
+   lCtl := ( ValType( nShift ) == "N" .AND. hb_bitAnd( Int( nShift ), HB_GTI_KBD_CTRL ) != 0 )
+   IF ! lAlt .OR. lCtl
+      RETURN 0
+   ENDIF
+   DO CASE
+   CASE cCh == "A"
+      RETURN 1
+   CASE cCh == "C"
+      RETURN 2
+   ENDCASE
+RETURN 0
+
+/* S3: the label of button 1..2 with its quick key marked, so the letter is inside
+ * its own word and the paint and the rule cannot disagree. PURE. */
+FUNCTION HcNetLoginLabel( nBtn )
+   DO CASE
+   CASE ValType( nBtn ) == "N" .AND. Int( nBtn ) == 1
+      RETURN "~A~ccept"
+   CASE ValType( nBtn ) == "N" .AND. Int( nBtn ) == 2
+      RETURN "~C~ancel"
+   ENDCASE
+RETURN ""
+
+/* S3: one button of the box (the same look as the ones of the File attributes
+ * dialog: focus in the yellow of the family, the other one white on dark grey,
+ * and the quick key painted inside the label). */
+STATIC PROCEDURE HcNetLoginBtn( nRow, nCol, cLabel, lFocus, nKind )
+   LOCAL c := "[ " + cLabel + " ]"
+   LOCAL cPlain := StrTran( c, "~", "" )
+   LOCAL cColor := iif( lFocus, UI_C_LISTSEL, UI_C_MENUKEY )
+   SetColor( cColor )
+   @ nRow, nCol SAY Space( Len( cPlain ) )
+   UiDrawHot( nRow, nCol, c, cColor, iif( lFocus, UI_C_HOTSEL, UI_C_HOTON ) )
+   HcSyncCtlAdd( nRow, nCol, Len( cPlain ), "NLGBTN", nKind )
+   SetColor( UI_C_BOX )
+RETURN
+
+/* S3: the whole box, in ONE paint block owned by the caller. The two fields are
+ * inputs (soft background at rest, the ONE focus colour when focused) and the
+ * password is painted as asterisks ALWAYS - it is never shown, not even while it
+ * is being typed (UiLineEdit with lSecret). */
+STATIC PROCEDURE HcNetLoginPaint( nT, nL, nR, nB, cServer, cUser, cPass, cMsg, nFoc )
+   LOCAL nW := nR - 4 - HC_NLG_LBL_W, nCol, nBtnW
+   UiShadow( nT, nL, nT + nB, nL + nR )
+   UiFillBox( nT, nL, nT + nB, nL + nR, UI_C_BOX )
+   UiFrame( nT, nL, nT + nB, nL + nR, UI_C_BOX, .T. )
+   SetColor( UI_C_CHIP )
+   @ nT, nL + 2 SAY " Connect to "
+   SetColor( UI_C_BOX )
+   @ nT + HC_NLG_R_SRV, nL + 2 SAY "Server:"
+   @ nT + HC_NLG_R_SRV, nL + 2 + HC_NLG_LBL_W SAY PadR( Left( cServer, nW ), nW )
+   @ nT + HC_NLG_R_USER, nL + 2 SAY "User name:"
+   @ nT + HC_NLG_R_PASS, nL + 2 SAY "Password:"
+   HcSyncCtlAdd( nT + HC_NLG_R_USER, nL + 2, HC_NLG_LBL_W + nW, "NLGFLD", HC_NLGN_USER )
+   HcSyncCtlAdd( nT + HC_NLG_R_PASS, nL + 2, HC_NLG_LBL_W + nW, "NLGFLD", HC_NLGN_PASS )
+   nCol := nL + 2 + HC_NLG_LBL_W
+   SetColor( iif( nFoc == HC_NLGN_USER, UI_C_LISTSEL, UI_C_FIELDBG ) )
+   @ nT + HC_NLG_R_USER, nCol SAY PadR( Left( cUser, nW ), nW )
+   SetColor( iif( nFoc == HC_NLGN_PASS, UI_C_LISTSEL, UI_C_FIELDBG ) )
+   @ nT + HC_NLG_R_PASS, nCol SAY PadR( Replicate( "*", Min( Len( cPass ), nW ) ), nW )
+   SetColor( iif( Empty( cMsg ), UI_C_DIM, UI_C_ERR ) )
+   @ nT + HC_NLG_R_MSG, nL + 2 SAY PadR( iif( Empty( cMsg ), ;
+        "The password is never written to disk nor to the log.", cMsg ), nR - 4 )
+   nBtnW := Len( StrTran( HcNetLoginLabel( 1 ), "~", "" ) ) + 4 + 3 + ;
+            Len( StrTran( HcNetLoginLabel( 2 ), "~", "" ) ) + 4
+   nCol := nL + Max( 2, Int( ( nR - nBtnW ) / 2 ) )
+   HcNetLoginBtn( nT + HC_NLG_R_BTN, nCol, HcNetLoginLabel( 1 ), nFoc == HC_NLGN_ACCEPT, HC_NLGN_ACCEPT )
+   HcNetLoginBtn( nT + HC_NLG_R_BTN, nCol + nBtnW - Len( StrTran( HcNetLoginLabel( 2 ), "~", "" ) ) - 4, ;
+                  HcNetLoginLabel( 2 ), nFoc == HC_NLGN_CANCEL, HC_NLGN_CANCEL )
+   nCol := HcHintKey( nT + HC_NLG_R_HINT, nL + 2, "Tab", "Next" )
+   nCol := HcHintKey( nT + HC_NLG_R_HINT, nCol, "Enter", "Do" )
+   nCol := HcHintKey( nT + HC_NLG_R_HINT, nCol, "Esc", "Cancel" )
+   SetColor( UI_C_BOX )
+RETURN
+
+/* S3: the credentials box. Returns .T. when the connection with <cTarget> was
+ * established (the caller then retries the read) and .F. when the user cancelled.
+ * A failed attempt keeps the box OPEN with the reason in the message row: the
+ * password is never echoed and never leaves this screen. */
+STATIC FUNCTION HcNetDialog( cServer, cTarget, cUserOut, cPassOut )
+   LOCAL cUser := s_cHcNetUser, cPass := "", cMsg := "", cSeed := ""
+   LOCAL nFoc := HC_NLGN_USER, nT, nL, nR, nB, cSave, cOldCur
+   LOCAL lPaint := .T., lDone := .F., lOk := .F., nKey, nShift, cRing, nHot
+   LOCAL aCtl, nKind, cNew, nErr, nW
+
+   IF Empty( cTarget )
+      RETURN .F.
+   ENDIF
+   nR := Min( HC_NLG_W, Max( 44, MaxCol() + 1 - 6 ) )
+   nB := HC_NLG_H
+   nT := UiFitRow( UiCenterRow( nB + 1 ), nB + 1 )
+   nL := UiFitCol( UiCenterCol( nR ), nR + 1 )
+   nW := nR - 4 - HC_NLG_LBL_W
+   HcAltHookFlush()
+   HcMouseClickDrain()
+   cOldCur := SetCursor( 0 )
+   cSave := SaveScreen( nT, nL, nT + nB + 1, Min( nL + nR + 1, MaxCol() ) )
+   DO WHILE ! lDone
+      IF lPaint
+         UiPaintBegin()
+         HcSyncCtlReset()
+         HcNetLoginPaint( nT, nL, nR, nB, cServer, cUser, cPass, cMsg, nFoc )
+         UiPaintEnd()
+         lPaint := .F.
+      ENDIF
+      nKey := Inkey( 0.05 )
+      nShift := HcShiftState()
+      cRing := HcHookDrain()
+      IF Len( cRing ) > 0
+         nKey   := Asc( Left( cRing, 1 ) )
+         nShift := HB_GTI_KBD_ALT
+      ENDIF
+      IF nKey == 0 .AND. HcMouseRightClick()
+         nKey := K_ESC
+      ENDIF
+      IF nKey == 0
+         aCtl := HcSyncCtlAt( HcMouseClickRow(), HcMouseClickCol() )
+         HcMouseClickDbl()
+         HcMouseWheel()
+         IF hb_IsNIL( aCtl )
+            LOOP
+         ENDIF
+         nKind := aCtl[ 5 ]
+         IF aCtl[ 4 ] == "NLGBTN"
+            nFoc := nKind
+            nKey := K_ENTER
+         ELSEIF nKind == HC_NLGN_USER
+            IF nFoc == HC_NLGN_USER
+               nKey := K_ENTER
+            ELSE
+               nFoc := HC_NLGN_USER
+               lPaint := .T.
+            ENDIF
+         ELSEIF nKind == HC_NLGN_PASS
+            IF nFoc == HC_NLGN_PASS
+               nKey := K_ENTER
+            ELSE
+               nFoc := HC_NLGN_PASS
+               lPaint := .T.
+            ENDIF
+         ENDIF
+         IF nKey == 0
+            LOOP
+         ENDIF
+      ENDIF
+      IF nKey == 0
+         LOOP
+      ENDIF
+      nHot := HcNetLoginHot( nKey, nShift )
+      DO CASE
+      CASE nHot == 1
+         nFoc := HC_NLGN_ACCEPT
+         nKey := K_ENTER
+      CASE nHot == 2
+         nFoc := HC_NLGN_CANCEL
+         nKey := K_ENTER
+      ENDCASE
+      DO CASE
+      CASE nKey == K_ESC
+         lDone := .T.
+      CASE nKey == K_TAB .OR. nKey == K_DOWN
+         nFoc := HcNetLoginStep( nFoc, 1 )
+         lPaint := .T.
+      CASE nKey == K_SH_TAB .OR. nKey == K_UP
+         nFoc := HcNetLoginStep( nFoc, -1 )
+         lPaint := .T.
+      CASE ( nFoc == HC_NLGN_USER .OR. nFoc == HC_NLGN_PASS ) .AND. ;
+           nKey >= 32 .AND. nKey <= 126
+         /* "typing enters the field": the key opens the editor and lands on it */
+         cSeed := Chr( nKey )
+         IF nFoc == HC_NLGN_USER
+            cNew := UiLineEdit( nT + HC_NLG_R_USER, nL + 2 + HC_NLG_LBL_W, nW, ;
+                                cUser, .F., UI_C_LISTSEL, .F., .T., "", "", .F., .F., .F., cSeed )
+            IF ValType( cNew ) == "C"
+               cUser := cNew
+            ENDIF
+         ELSE
+            cNew := UiLineEdit( nT + HC_NLG_R_PASS, nL + 2 + HC_NLG_LBL_W, nW, ;
+                                cPass, .F., UI_C_LISTSEL, .F., .T., "", "", .F., .F., .T., cSeed )
+            IF ValType( cNew ) == "C"
+               cPass := cNew
+            ENDIF
+         ENDIF
+         HcAltHookFlush()
+         IF UiEditExit() == K_TAB
+            nFoc := HcNetLoginStep( nFoc, 1 )
+         ELSEIF UiEditExit() == K_SH_TAB
+            nFoc := HcNetLoginStep( nFoc, -1 )
+         ENDIF
+         lPaint := .T.
+      CASE nFoc == HC_NLGN_USER .AND. nKey == K_ENTER
+         cNew := UiLineEdit( nT + HC_NLG_R_USER, nL + 2 + HC_NLG_LBL_W, nW, ;
+                             cUser, .F., UI_C_LISTSEL, .F., .T. )
+         HcAltHookFlush()
+         IF ValType( cNew ) == "C"
+            cUser := cNew
+         ENDIF
+         IF UiEditExit() == K_TAB
+            nFoc := HcNetLoginStep( nFoc, 1 )
+         ELSEIF UiEditExit() == K_SH_TAB
+            nFoc := HcNetLoginStep( nFoc, -1 )
+         ENDIF
+         lPaint := .T.
+      CASE nFoc == HC_NLGN_PASS .AND. nKey == K_ENTER
+         cNew := UiLineEdit( nT + HC_NLG_R_PASS, nL + 2 + HC_NLG_LBL_W, nW, ;
+                             cPass, .F., UI_C_LISTSEL, .F., .T., "", "", .F., .F., .T. )
+         HcAltHookFlush()
+         IF ValType( cNew ) == "C"
+            cPass := cNew
+         ENDIF
+         IF UiEditExit() == K_TAB
+            nFoc := HcNetLoginStep( nFoc, 1 )
+         ELSEIF UiEditExit() == K_SH_TAB
+            nFoc := HcNetLoginStep( nFoc, -1 )
+         ENDIF
+         lPaint := .T.
+      CASE nFoc == HC_NLGN_ACCEPT .AND. ( nKey == K_ENTER .OR. nKey == K_SPACE )
+         nErr := HcNetUseRaw( cTarget, cUser, cPass )
+         IF nErr == 0
+            s_cHcNetUser := cUser
+            lOk   := .T.
+            lDone := .T.
+         ELSE
+            cMsg  := HcNetErrText( nErr )
+            nFoc  := iif( HcNetErrKind( nErr ) == "CRED", HC_NLGN_PASS, nFoc )
+            lPaint := .T.
+         ENDIF
+      CASE nFoc == HC_NLGN_CANCEL .AND. ( nKey == K_ENTER .OR. nKey == K_SPACE )
+         lDone := .T.
+      ENDCASE
+   ENDDO
+   RestScreen( nT, nL, nT + nB + 1, Min( nL + nR + 1, MaxCol() ), cSave )
+   SetCursor( cOldCur )
+   SetColor( UI_C_DESKTOP )
+   /* S6: the connection that just worked is made again by the caller with these
+    * credentials (the box is the only place that knows them). They are copies for
+    * the caller's locals: the box keeps none. */
+   IF lOk
+      cUserOut := cUser
+      cPassOut := cPass
+   ENDIF
+RETURN lOk
+
+/* ---- the neighbourhood screen (S2) --------------------------------- */
+
+/* S2: the address row: asks for a UNC path and answers what HcNetAddr() parsed,
+ * or NIL when the user cancelled. */
+STATIC FUNCTION HcNetAskAddr()
+   /* lSelAll = .T. (the convention of a seeded field, S3 of commander-cleanup.md):
+    * the last address comes SELECTED, so typing a new one replaces it instead of
+    * being appended to it */ 
+   LOCAL cNew := UiInput( "Network address (\\server\share):", s_cHcNetLast, HC_NET_ADDR_W, .T. )
+   LOCAL a
+   IF ValType( cNew ) != "C"
+      RETURN NIL
+   ENDIF
+   a := HcNetAddr( cNew )
+   IF ! a[ 1 ]
+      UiErr( "That is not a network address:" + hb_eol() + AllTrim( cNew ), "Network" )
+      RETURN NIL
+   ENDIF
+   s_cHcNetLast := AllTrim( cNew )
+RETURN a
+
+/* S2: one chip of the bottom row, painted AND registered so a click runs that
+ * key (the rule of every screen of this program: no second copy of the layout). */
+STATIC FUNCTION HcNetHint( nRow, nCol, cKey, cAct )
+   LOCAL nOut := HcHintKey( nRow, nCol, cKey, cAct )
+   HcSyncCtlAdd( nRow, nCol, nOut - nCol, "KEY", cKey )
+RETURN nOut
+
+/* S6: the wait row, painted over the message row of the box while a native
+ * listing (or the connection to a share) is working. It is called from the poll
+ * loop of the loader through the code block the screen passes in, so the layout
+ * lives in ONE place: here, with the geometry it was given. */
+STATIC PROCEDURE HcNetBusyRow( nT, nL, nR, cMsg )
+   UiPaintBegin()
+   SetColor( UI_C_DIM )
+   @ nT + HC_NET_R_MSG, nL + 2 SAY PadR( Left( cMsg, nR - 4 ), nR - 4 )
+   SetColor( UI_C_BOX )
+   UiPaintEnd()
+RETURN
+
+/* S2: the whole browser, in ONE paint block owned by the caller. Each row of the
+ * list is registered too, so a click selects it (and a second one opens it). */
+STATIC PROCEDURE HcNetPaint( nT, nL, nR, nB, aStack, aView, nSel, nTop, cMsg, lErr )
+   LOCAL i, nRow, aRow, cLine, nCol, nW := nR - 4, aLev
+   aLev := aStack[ Len( aStack ) ]
+   UiShadow( nT, nL, nT + nB, nL + nR )
+   UiFillBox( nT, nL, nT + nB, nL + nR, UI_C_BOX )
+   UiFrame( nT, nL, nT + nB, nL + nR, UI_C_BOX, .T. )
+   SetColor( UI_C_CHIP )
+   @ nT, nL + 2 SAY " Network neighborhood "
+   SetColor( UI_C_DIM )
+   @ nT + HC_NET_R_PATH, nL + 2 SAY PadR( HcPathTitle( HcNetPathText( aStack ), nW ), nW )
+   @ nT + HC_NET_R_HEAD, nL + 2 SAY PadR( Replicate( "-", nW ), nW )
+   FOR i := 1 TO HC_NET_ROWS
+      nRow := nT + HC_NET_FIRST + i - 1
+      IF nTop + i - 1 > Len( aView )
+         SetColor( UI_C_BOX )
+         @ nRow, nL + 2 SAY Space( nW )
+      ELSE
+         aRow := aView[ nTop + i - 1 ]
+         cLine := HcNetRowText( aRow, nW )
+         SetColor( iif( nTop + i - 1 == nSel, UI_C_LISTSEL, UI_C_BOX ) )
+         @ nRow, nL + 2 SAY cLine
+         HcSyncCtlAdd( nRow, nL + 2, nW, "NETROW", nTop + i - 1 )
+      ENDIF
+   NEXT
+   SetColor( iif( lErr, UI_C_ERR, UI_C_DIM ) )
+   @ nT + HC_NET_R_MSG, nL + 2 SAY PadR( cMsg, nW )
+   nCol := nL + 2
+   nCol := HcNetHint( nT + HC_NET_R_KEY, nCol, "Enter", "Open" )
+   nCol := HcNetHint( nT + HC_NET_R_KEY, nCol, "Backspace", "Up" )
+   nCol := HcNetHint( nT + HC_NET_R_KEY, nCol, "F5", "Refresh" )
+   nCol := HcNetHint( nT + HC_NET_R_KEY, nCol, "F6", "Connect as" )
+   nCol := HcNetHint( nT + HC_NET_R_KEY, nCol, "Esc", "Cancel" )
+   SetColor( UI_C_BOX )
+RETURN
+
+/* S2: the network neighbourhood. On success the panel <nId> is left at the root
+ * of the share that was chosen (HcGoFolder(), the same door the drives and the
+ * user folders use) and .T. is answered; .F. leaves everything as it was.
+ * <cStart> is a server ("\\\\SERVER") to open the list of its shares directly,
+ * which is what `..` at the root of a share does. */
+FUNCTION HcNetPick( nId, cStart )
+   LOCAL aP := HcPanel( nId ), aStack := {}, aLev, aView, aRow, aCtl
+   LOCAL nT, nL, nR, nB, cSave, cOldCur, lPaint := .T., lDone := .F., lOk := .F.
+   LOCAL nKey, nShift, cRing, nSel, nTop, cMsg, lErr, nNotch, nIdx, cDir
+   LOCAL nErr, cSrv, cTgt, aAddr, lDbl, bBusy, aOld
+
+   IF ! HB_ISARRAY( aP )
+      RETURN .F.
+   ENDIF
+   /* S3 of commander-link.md: a linked panel is not a local one, so a network
+    * path of THIS machine has nothing to do there */
+   IF HcLinkPanel( aP )
+      UiErr( "Commander Link: the remote panel is read-only, that action is not available.", ;
+             "Network" )
+      RETURN .F.
+   ENDIF
+   IF ! Empty( cStart )
+      AAdd( aStack, HcNetRootLevel() )
+      AAdd( aStack, HcNetShareLevel( cStart ) )
+   ELSE
+      AAdd( aStack, HcNetRootLevel() )
+   ENDIF
+   aLev  := aStack[ Len( aStack ) ]
+   nSel  := 1
+   nTop  := 1
+   nR    := Min( HC_NET_W, Max( 50, MaxCol() + 1 - 8 ) )
+   nB    := HC_NET_BOXH
+   nT    := UiFitRow( UiCenterRow( nB + 1 ), nB + 1 )
+   nL    := UiFitCol( UiCenterCol( nR ), nR + 1 )
+   HcAltHookFlush()
+   HcMouseClickDrain()
+   cOldCur := SetCursor( 0 )
+   cSave := SaveScreen( nT, nL, nT + nB + 1, Min( nL + nR + 1, MaxCol() ) )
+   /* S6: the counter of the wait is painted in the message row of the box, so the
+    * box has to be on screen BEFORE the first listing: a slow (or asleep) server
+    * must never look like a hung program. The block carries the geometry, so the
+    * loader can call it without knowing anything about the layout. */
+   bBusy := {| cWhat | HcNetBusyRow( nT, nL, nR, cWhat ) }
+   UiPaintBegin()
+   HcSyncCtlReset()
+   HcNetPaint( nT, nL, nR, nB, aStack, {}, 1, 1, ;
+               HcNetBusyText( HcNetWaitWhat( aLev ), 0, 0 ), .F. )
+   UiPaintEnd()
+   HcNetLoadLevel( aLev, bBusy )
+   IF s_lHcNetCancel
+      /* Esc while the FIRST listing was working: the browser was not wanted */
+      lDone := .T.
+   ENDIF
+   DO WHILE ! lDone
+      aLev  := aStack[ Len( aStack ) ]
+      aView := HcNetView( aLev, Len( aStack ) > 1 )
+      nSel  := Min( Max( 1, nSel ), Len( aView ) )
+      nTop  := HcNetScroll( nSel, nTop, Len( aView ), HC_NET_ROWS )
+      aLev[ HC_NL_SEL ] := nSel
+      aLev[ HC_NL_TOP ] := nTop
+      IF lPaint
+         nErr := aLev[ HC_NL_ERR ]
+         lErr := ( nErr != 0 )
+         /* the message row says what happened, not what the chips below already
+          * say: the error, the empty server, or how many rows there are */
+         cMsg := iif( lErr, HcNetErrText( nErr ), ;
+                 LTrim( Str( Len( aView ) ) ) + " row(s)" + ;
+                 iif( aLev[ HC_NL_SHARES ] .AND. Empty( aLev[ HC_NL_ROWS ] ), ;
+                      "  -  the server did not list any shared folder", "" ) )
+         UiPaintBegin()
+         HcSyncCtlReset()
+         HcNetPaint( nT, nL, nR, nB, aStack, aView, nSel, nTop, cMsg, lErr )
+         UiPaintEnd()
+         lPaint := .F.
+      ENDIF
+      nKey := Inkey( 0.05 )
+      nShift := HcShiftState()
+      cRing := HcHookDrain()          /* the Alt ring does not belong to this box */
+      IF nKey == 0 .AND. HcMouseRightClick()
+         nKey := K_ESC
+      ENDIF
+      IF nKey == 0
+         nNotch := HcMouseWheel()
+         IF nNotch != 0
+            nSel := Min( Max( 1, nSel - nNotch ), Len( aView ) )
+            nTop := HcNetScroll( nSel, nTop, Len( aView ), HC_NET_ROWS )
+            lPaint := .T.
+            LOOP
+         ENDIF
+         aCtl := HcSyncCtlAt( HcMouseClickRow(), HcMouseClickCol() )
+         lDbl := HcMouseClickDbl()      /* read ONCE, whatever the cell is */
+         IF hb_IsNIL( aCtl )
+            LOOP
+         ENDIF
+         IF aCtl[ 4 ] == "KEY"
+            nKey := HcSyncChipInput( aCtl[ 5 ] )[ 1 ]
+         ELSEIF aCtl[ 4 ] == "NETROW"
+            nIdx := aCtl[ 5 ]
+            IF lDbl .OR. nIdx == nSel
+               nKey := K_ENTER
+            ELSE
+               nSel := nIdx
+               lPaint := .T.
+            ENDIF
+         ENDIF
+         IF nKey == 0
+            LOOP
+         ENDIF
+      ENDIF
+      IF nKey == 0
+         LOOP
+      ENDIF
+      DO CASE
+      CASE nKey == K_ESC
+         lDone := .T.
+      CASE nKey == K_UP
+         nSel := Max( 1, nSel - 1 )
+         lPaint := .T.
+      CASE nKey == K_DOWN
+         nSel := Min( Len( aView ), nSel + 1 )
+         lPaint := .T.
+      CASE nKey == K_PGUP
+         nSel := Max( 1, nSel - HC_NET_ROWS )
+         lPaint := .T.
+      CASE nKey == K_PGDN
+         nSel := Min( Len( aView ), nSel + HC_NET_ROWS )
+         lPaint := .T.
+      CASE nKey == K_HOME
+         nSel := 1
+         lPaint := .T.
+      CASE nKey == K_END
+         nSel := Len( aView )
+         lPaint := .T.
+      CASE nKey == K_BS .AND. Len( aStack ) > 1
+         ASize( aStack, Len( aStack ) - 1 )
+         aLev := aStack[ Len( aStack ) ]
+         nSel := aLev[ HC_NL_SEL ]
+         nTop := aLev[ HC_NL_TOP ]
+         lPaint := .T.
+      CASE nKey == K_F5
+         HcNetLoadLevel( aLev, bBusy )
+         lPaint := .T.
+      CASE nKey == K_F6
+         aRow := aView[ nSel ]
+         cSrv := ""
+         cTgt := ""
+         IF aRow[ HC_NR_KIND ] == "S"
+            cSrv := HcNetServer( aRow[ HC_NR_REMOTE ] )
+            cTgt := aRow[ HC_NR_REMOTE ]
+         ELSEIF aRow[ HC_NR_KIND ] == "N" .AND. HcNetNodeKind( aRow[ HC_NR_DISP ] ) == "SERV"
+            cSrv := aRow[ HC_NR_REMOTE ]
+            cTgt := cSrv + "\IPC$"
+         ENDIF
+         IF ! Empty( cSrv )
+            IF HcNetDialog( cSrv, cTgt )
+               HcNetLoadLevel( aLev, bBusy )
+               lPaint := .T.
+            ENDIF
+         ENDIF
+      CASE nKey == K_ENTER .OR. nKey == K_SPACE .OR. nKey == K_INS
+         aRow := aView[ nSel ]
+         DO CASE
+         CASE aRow[ HC_NR_KIND ] == "U"
+            IF Len( aStack ) > 1
+               ASize( aStack, Len( aStack ) - 1 )
+               aLev := aStack[ Len( aStack ) ]
+               nSel := aLev[ HC_NL_SEL ]
+               nTop := aLev[ HC_NL_TOP ]
+               lPaint := .T.
+            ENDIF
+         CASE aRow[ HC_NR_KIND ] == "A"
+            aAddr := HcNetAskAddr()
+            IF HB_ISARRAY( aAddr )
+               IF Empty( aAddr[ 3 ] )
+                  aOld := aStack
+                  aStack := { HcNetRootLevel(), HcNetShareLevel( aAddr[ 2 ] ) }
+                  HcNetLoadLevel( aStack[ 2 ], bBusy )
+                  IF s_lHcNetCancel
+                     aStack := aOld
+                  ELSE
+                     nSel := 1
+                     nTop := 1
+                  ENDIF
+                  lPaint := .T.
+               ELSE
+                  cDir := aAddr[ 2 ] + "\" + aAddr[ 3 ] + ;
+                          iif( Empty( aAddr[ 4 ] ), "", "\" + aAddr[ 4 ] ) + "\"
+                  IF HcNetOpenShare( aAddr[ 2 ] + "\" + aAddr[ 3 ], aAddr[ 2 ], bBusy )
+                     /* S6: the panel still has to list the share over SMB, and the
+                      * first listing of a cold share can take a moment: say what it
+                      * is doing instead of leaving the last message on screen */
+                     Eval( bBusy, "Opening " + aAddr[ 2 ] + "\" + aAddr[ 3 ] + " ..." )
+                     IF HcGoFolder( nId, cDir )
+                        lOk   := .T.
+                        lDone := .T.
+                     ENDIF
+                  ENDIF
+                  lPaint := .T.
+               ENDIF
+            ENDIF
+         CASE aRow[ HC_NR_KIND ] == "N" .AND. HcNetNodeKind( aRow[ HC_NR_DISP ] ) == "SERV"
+            AAdd( aStack, HcNetShareLevel( aRow[ HC_NR_REMOTE ] ) )
+            HcNetLoadLevel( aStack[ Len( aStack ) ], bBusy )
+            IF s_lHcNetCancel
+               ASize( aStack, Len( aStack ) - 1 )   /* Esc: stay where we were */
+            ELSE
+               nSel := 1
+               nTop := 1
+            ENDIF
+            lPaint := .T.
+         CASE aRow[ HC_NR_KIND ] == "N"
+            AAdd( aStack, HcNetNodeLevel( aRow ) )
+            HcNetLoadLevel( aStack[ Len( aStack ) ], bBusy )
+            IF s_lHcNetCancel
+               ASize( aStack, Len( aStack ) - 1 )   /* Esc: stay where we were */
+            ELSE
+               nSel := 1
+               nTop := 1
+            ENDIF
+            lPaint := .T.
+         CASE aRow[ HC_NR_KIND ] == "S"
+            IF HcNetOpenShare( aRow[ HC_NR_REMOTE ], HcNetServer( aRow[ HC_NR_REMOTE ] ), bBusy )
+               /* S6: the panel still has to list the share over SMB, and the
+                * first listing of a cold share can take a moment: say what it is
+                * doing instead of leaving the last message on screen */
+               Eval( bBusy, "Opening " + aRow[ HC_NR_REMOTE ] + " ..." )
+               IF HcGoFolder( nId, aRow[ HC_NR_REMOTE ] + "\" )
+                  lOk   := .T.
+                  lDone := .T.
+               ENDIF
+            ENDIF
+            lPaint := .T.
+         ENDCASE
+      ENDCASE
+   ENDDO
+   RestScreen( nT, nL, nT + nB + 1, Min( nL + nR + 1, MaxCol() ), cSave )
+   SetCursor( cOldCur )
+   SetColor( UI_C_DESKTOP )
+RETURN lOk
+
+/* S4: the `Network...` row of the `Go to` cascade and of the two pickers. The
+ * block carries the panel id as a LOCAL of this call, so it survives the loop
+ * that built the menu (the same reason HcGoToBlock() exists). */
+FUNCTION HcGoToNetBlock( nId )
+RETURN {|| HcNetPick( nId, "" ) }
 
 /* =====================================================================
  *  Painting (S6 colours, S7 geometry, one paint block per refresh)
@@ -4341,6 +5746,24 @@ FUNCTION HcJoinLines( aLines )
    NEXT
 RETURN c
 
+/* S143: .T. when the NAME of the file has an extension that is text by
+ * convention (HC_TEXT_EXTS of bp_def.ch: .txt, .log, .prg, .csv, ...). The
+ * extension is taken after the LAST dot of the FILE NAME -- never of the path,
+ * because a folder may have dots in it (the same rule as HcLangOf()) -- and
+ * compared without case. PURE, so the headless bank pins it. */
+FUNCTION HcIsTextExt( cFile )
+   LOCAL cName, nDot, cExt
+   IF ValType( cFile ) != "C" .OR. Len( cFile ) == 0
+      RETURN .F.
+   ENDIF
+   cName := SubStr( cFile, Rat( "\", cFile ) + 1 )
+   nDot := Rat( ".", cName )
+   IF nDot == 0 .OR. nDot == Len( cName )
+      RETURN .F.
+   ENDIF
+   cExt := Lower( SubStr( cName, nDot + 1 ) )
+RETURN ( " " + cExt + " " ) $ HC_TEXT_EXTS
+
 /* A text file has no control characters other than TAB, CR and LF. The test
  * is 29 At() calls (fast C scans) instead of a character by character loop
  * over a buffer of up to HE_MAXSIZE bytes. */
@@ -4356,11 +5779,23 @@ RETURN c
  *     starts with 20 4E 16 00 and carries NULs: it is a packed config, NOT a
  *     text .ini) correctly refused.
  * The trailing ^Z is dropped when the file is read (HcReadText), so it is never
- * painted. */
-FUNCTION HcIsBinaryText( cText )
+ * painted.
+ *
+ * S143: `lSoft` (.F. by default, so every existing caller keeps the strict rule)
+ * is the rule of a file whose EXTENSION is text by convention (HcIsTextExt()).
+ * Measured with the user's `temp.txt`: a report straight off a printer starts
+ * with ESC L A N D (0x1B, the ANSI prologue) and is plain ASCII after that, and
+ * it was refused as binary. In the soft mode the control bytes that a text file
+ * legitimately carries (ESC, FF, BEL, BS...) are tolerated and only a NUL byte
+ * still says "binary", because that is what a UTF-16 file or a packed one looks
+ * like -- and that is the one that would paint a screen full of garbage. */
+FUNCTION HcIsBinaryText( cText, lSoft )
    LOCAL i
    IF ValType( cText ) != "C"
       RETURN .F.
+   ENDIF
+   IF lSoft == .T.
+      RETURN At( Chr( 0 ), cText ) > 0
    ENDIF
    FOR i := 0 TO 31
       IF i != 9 .AND. i != 10 .AND. i != 13 .AND. i != 26
@@ -4645,9 +6080,13 @@ RETURN n
  * ===================================================================== */
 
 /* .T. while the command line is in use: it has text, or the user is walking
- * the history (so Up/Down keep recalling instead of moving the panel) */
+ * the history (so Up/Down keep recalling instead of moving the panel).
+ * MEASURED trap 46: Empty() is .T. for a string of SPACES too, so asking
+ * "is there text?" with it made the line idle the moment it held only blanks
+ * (and Del then deleted files instead of editing the line): the question is
+ * Len() > 0. */
 STATIC FUNCTION HcCmdBusy( aP )
-RETURN ! Empty( aP[ HC_P_CMD ] ) .OR. s_nHcHist > 0
+RETURN Len( aP[ HC_P_CMD ] ) > 0 .OR. s_nHcHist > 0
 
 STATIC PROCEDURE HcCmdClear( aP )
    aP[ HC_P_CMD ] := ""
@@ -4657,7 +6096,12 @@ RETURN
 
 STATIC FUNCTION HcCmdInsert( aP, cText )
    LOCAL nPos := aP[ HC_P_CMDCOL ]
-   IF Empty( cText )
+   /* a SPACE is a character of the line. `Empty()` answers .T. for a string of
+    * spaces (trap 46), so testing the argument with it threw every space away
+    * and no command could be typed with its arguments ("dir /w" came out as
+    * "dir/w", a path with blanks never finished typing). The test is the
+    * length, whatever the character is. */
+   IF ValType( cText ) != "C" .OR. Len( cText ) < 1
       RETURN .F.
    ENDIF
    aP[ HC_P_CMD ] := Stuff( aP[ HC_P_CMD ], nPos + 1, 0, cText )
@@ -4746,6 +6190,10 @@ RETURN
 STATIC PROCEDURE HcRunCmd( aP )
    LOCAL c := AllTrim( aP[ HC_P_CMD ] ), cFull
    IF Empty( c )
+      /* a line of blanks only: there is nothing to run, so Enter just clears
+       * it (it is a line of the prompt, not the empty prompt that acts on the
+       * panel under the cursor) */
+      HcCmdClear( aP )
       RETURN
    ENDIF
    /* S3: a linked panel runs nothing. Its HC_P_DIR is a path of the PEER, so
@@ -8094,9 +9542,19 @@ STATIC PROCEDURE HcHelp()
       "               closes it and STAYS on the entry found); ANY other key", ;
       "               closes the search and then acts normally", ;
       "  Ctrl-D       go to a Windows folder of the user (Desktop, Downloads,", ;
-      "               Documents, Pictures, Favorites) in the active panel", ;
-      "  Alt-F1/F2    choose the drive OR one of those folders of the left /", ;
-      "               right panel", ;
+      "               Documents, Pictures, Favorites) or to the NETWORK, in the", ;
+      "               active panel", ;
+      "  Alt-F1/F2    choose the drive, one of those folders or the NETWORK of", ;
+      "               the left / right panel", ;
+      "  Network      the last row of those lists (and `N` of Left/Right > Go to)", ;
+      "               opens the neighbourhood: the computers of the LAN (and,", ;
+      "               when Windows offers them, provider containers) and their", ;
+      "               shared resources. Enter walks down, Backspace or", ;
+      "               [..] walks back, F5 reads the level again, F6 (`Connect", ;
+      "               as...`) asks for a user and a password, and `Address...`", ;
+      "               takes a typed \\SERVER\SHARE. A share opens like any", ;
+      "               folder (F3/F4/F5..F8 work there); `..` at its root comes", ;
+      "               back to the browser on that server", ;
       "  Mouse        the wheel scrolls the active panel, a click on a", ;
       "               row selects it, a click on the header Name/Size/Date", ;
       "               sorts the FILES of that panel by that column (the same", ;
@@ -9586,7 +11044,10 @@ FUNCTION HcIsBinaryFile( cFile )
       ENDIF
    ENDIF
    FClose( hIn )
-RETURN HcIsBinaryText( cData )
+   /* S143: a name whose extension is text by convention is read as text even
+    * when it carries a control byte (the ESC prologue of a print dump); a NUL
+    * byte still turns it down */
+RETURN HcIsBinaryText( cData, HcIsTextExt( cFile ) )
 
 /* the whole file for the viewer, up to HX_MAXSIZE: { lOk, cData, cError } */
 STATIC FUNCTION HcReadBytes( cFile )
@@ -10625,7 +12086,7 @@ STATIC FUNCTION HcReadText( cFile )
       ENDIF
    ENDIF
    FClose( nHandle )
-   IF HcIsBinaryText( cData )
+   IF HcIsBinaryText( cData, HcIsTextExt( cFile ) )
       RETURN { .F., {}, "Binary file: it is not shown." + hb_eol() + cFile }
    ENDIF
    /* S60: a DOS text file may end with Ctrl-Z (the old end-of-file marker); it
@@ -16989,13 +18450,38 @@ FUNCTION HcCdpShow( cLine, cId )
    ENDIF
    cFrom := HcCdpCanon( cId )
    IF Len( cFrom ) == 0
-      RETURN cLine
+      RETURN HcCdpVisible( cLine )
    ENDIF
    cScr := HcCdpCanon( HcCdpScreen() )
    IF Len( cScr ) == 0 .OR. cFrom == cScr
+      RETURN HcCdpVisible( cLine )
+   ENDIF
+RETURN HcCdpVisible( HcCdpTranslate( cLine, cFrom, cScr ) )
+
+/* S143: a control byte can legitimately sit in a text file -- the ESC prologue
+ * of a dump straight off a printer, a form feed in a report -- and the screen
+ * has no glyph for it: GTWVG painted a box character where the byte is. For
+ * PAINTING only, every control byte but TAB becomes a space: one byte per cell,
+ * so the caret, the selection and the search mark do not move, and the BUFFER
+ * (what F2 writes back) keeps the original bytes untouched. PURE, so the
+ * headless bank pins it. */
+FUNCTION HcCdpVisible( cLine )
+   LOCAL i, c := "", n
+   IF ! HB_ISSTRING( cLine )
+      RETURN ""
+   ENDIF
+   IF Len( cLine ) == 0
       RETURN cLine
    ENDIF
-RETURN HcCdpTranslate( cLine, cFrom, cScr )
+   FOR i := 1 TO Len( cLine )
+      n := Asc( SubStr( cLine, i, 1 ) )
+      IF n < 32 .AND. n != 9 .AND. n != 10 .AND. n != 13
+         c += " "
+      ELSE
+         c += SubStr( cLine, i, 1 )
+      ENDIF
+   NEXT
+RETURN c
 
 /* the number of BYTES the character that starts at the 0-based byte offset
  * nAt takes, or 0 when nAt is outside the line. One byte per character in a
@@ -20209,12 +21695,14 @@ FUNCTION HcSyncChipInput( cName )
    CASE cName == "F3"  ; RETURN { K_F3,  "" }
    CASE cName == "F4"  ; RETURN { K_F4,  "" }
    CASE cName == "F5"  ; RETURN { K_F5,  "" }
+   CASE cName == "F6"  ; RETURN { K_F6,  "" }
    CASE cName == "F7"  ; RETURN { K_F7,  "" }
    CASE cName == "F8"  ; RETURN { K_F8,  "" }
    CASE cName == "Enter" ; RETURN { K_ENTER, "" }
    CASE cName == "Esc" ; RETURN { K_ESC, "" }
    CASE cName == "Ins" ; RETURN { K_INS, "" }
    CASE cName == "Tab" ; RETURN { K_TAB, "" }
+   CASE cName == "Backspace" ; RETURN { K_BS, "" }
    CASE cName == "Ctrl-O" ; RETURN { K_CTRL_O, "" }
    /* K_CTRL_F and K_END are the same code 6 in this driver (AGENTS trap 37):
     * the caller that needs them apart reads the CTRL bit itself, and a screen
@@ -22200,7 +23688,7 @@ STATIC PROCEDURE HcCmpReadError( cFile, cError )
             FRead( nHandle, @cData, nSize )
          ENDIF
          FClose( nHandle )
-         IF HcIsBinaryText( cData )
+         IF HcIsBinaryText( cData, HcIsTextExt( cFile ) )
             UiMsg( cName + ": binary file cannot be compared.", "Compare" )
             RETURN
          ENDIF
@@ -27116,7 +28604,7 @@ FUNCTION HcFsRead( cFile, lHex )
       ENDIF
    ENDIF
    FClose( nHandle )
-   IF lHex != .T. .AND. HcIsBinaryText( cData )
+   IF lHex != .T. .AND. HcIsBinaryText( cData, HcIsTextExt( cFile ) )
       RETURN { .F., "", "Binary file" }
    ENDIF
 RETURN { .T., cData, "" }

@@ -178,7 +178,9 @@ This is the reconstructed BroPlus: record screens, the classic `F1..F9` menus an
   context menus (record and text).
 - **Browse view** (`F3` on a `*.DBF` in the panels) is the same grid in read-only mode.
 
-The menus keep the texts of the original dump:
+The menus keep the texts of the original dump. All of them are opened from **inside the DB manager** - the
+`F9` Dot prompt included: it is not a key of the file manager panels, you get to it with a database screen on
+the foreground and it works on the current work area.
 
 | Key | Menu | What it does |
 |---|---|---|
@@ -190,7 +192,7 @@ The menus keep the texts of the original dump:
 | `F6` | GlobalSet | driver, `Date Format` (the 14 layouts of the original), `Epoch`, cell edit, protected, hide deleted, softseek, themes, directories |
 | `F7` | Record | seek, goto, locate, skip, go top/bottom, append, delete/recall, copy/paste field, copy/paste record, view clipboard |
 | `F8` | Command | `Append From`, `Copy To`, `Replace`, `Count`, `List to Print`, `Sum/Average`, `Pack`, `Reindex`, `Zap` |
-| `F9` | Dot | xBase dot prompt |
+| `F9` | Dot | xBase dot prompt (from the DB manager) |
 
 Every menu row announces its **global accelerator** and it works from anywhere in the screen:
 
@@ -228,6 +230,18 @@ area:
 `SELECT`, `USE`, `INDEX ON`, `SET ORDER`, `GO TOP/BOTTOM`, `SKIP`, `COUNT`, `APPEND BLANK`, `REPLACE`,
 `DELETE`/`RECALL`, `PACK`, `ZAP`... Destructive commands ask in the input line itself. `Esc`/`EXIT` go back
 to the program, `QUIT` exits.
+
+#### Calling Harbour functions from the dot
+
+The prompt can only call what is linked inside `hwbro.exe`. To bring the Harbour function set into the
+executable, add this line to `src\hwbro.hbp` and rebuild:
+
+```
+${HARBOUR_DIR}/include/harbour.hbx
+```
+
+`harbour.hbx` pulls the Harbour functions into the `.exe` (statically linked), so they become available at the
+dot prompt and can be called like any other function there.
 
 ---
 
