@@ -769,7 +769,13 @@ STATIC s_nHcLinkPrev   := 0
  * the box reopens with the options it was left with. The query, the replacement
  * and their `[v]` history lists are GONE (S16): the user asked for the history
  * to be removed, so the box always opens with empty fields. */
-STATIC s_aHfChk  := { .F., .F., .F., .F., .F., .T. }
+/* S19 of hc-replace-editor.md: what the Find / Replace box was left with WHILE
+ * the view/edit screen is open - the two texts and the six checkboxes - and
+ * NOTHING once the screen is left. NIL means "nothing remembered", which is how
+ * every visit starts and ends (HcFindForget() at the top of HcFileScreen and on
+ * the way out). This is NOT the history of S16: there is no list and no `[v]`
+ * drop-down, only the state of the form, so there is nothing to pick from. */
+STATIC s_aHf  := NIL
 
 /* S3 of odd/tasks/hc-file-search.md: the session memory of the File search
  * screen, in memory only (no file, no BRO.INI - the decision of the whole
@@ -13456,6 +13462,13 @@ STATIC PROCEDURE HcFileScreen( cFile, lEdit )
     * mark. */
    LOCAL nTabHov := 0, nHov
 
+   /* S19: the Find / Replace box of THIS visit of the screen starts clean. It is
+    * cleared here, and not only on the way out, because the screen has three
+    * early returns (a tab whose file is gone) that would leave the memory of the
+    * previous visit in place. The viewer never opens that box, so the call is
+    * harmless there and saves a second rule. */
+   HcFindForget()
+
    /* ==== S1/S2/S11 of hc-editor-tabs.md: the editor works on a TAB of the
     * session and the viewer keeps exactly what it had. A tab that is already in
     * the session is RESUMED from its own record, so its buffer is NEVER read from
@@ -14607,6 +14620,8 @@ STATIC PROCEDURE HcFileScreen( cFile, lEdit )
 
    SetCursor( cPrev )
    SetColor( UI_C_DESKTOP )
+   /* S19: leaving the view/edit of the file throws the box away, as asked */
+   HcFindForget()
 RETURN
 
 /* =====================================================================
@@ -15423,16 +15438,22 @@ RETURN { aOut, aN[ HS_L1 ], aN[ HS_C1 ] }
  *  the same array and the session memory is written on the way out.
  * ===================================================================== */
 
-/* S86: the state array the dialog works on. `Whole document` starts ON (S4) and
- * the rest off; the six checkboxes come from s_aHfChk (the only thing the dialog
- * remembers, S10/S16). The fields always start EMPTY (S16: no history and no
- * last query), the message starts empty, and `In selection` can only be on when
- * the caller says there IS a selection. */
+/* S86/S19: the state array the dialog works on. `Whole document` starts ON (S4)
+ * and the rest off; while the view/edit screen is open the two TEXTS and the six
+ * CHECKBOXES come back from s_aHf, so closing the box and opening it again keeps
+ * what was typed (the request of S19). When s_aHf is NIL - which is the case
+ * when the screen is entered, and after it is left - the box starts clean: the
+ * fields empty and the defaults above. The MESSAGE is never remembered (it
+ * belongs to the last action), and `In selection` can only be on when the caller
+ * says there IS a selection. */
 FUNCTION HcFindState( lHasSel )
    LOCAL aSt := { "", "", .F., .F., .F., .F., .F., .T., .F., "" }, i
-   IF HB_ISARRAY( s_aHfChk )
-      FOR i := 1 TO Min( 6, Len( s_aHfChk ) )
-         aSt[ FS_CASE + i - 1 ] := ( ValType( s_aHfChk[ i ] ) == "L" .AND. s_aHfChk[ i ] )
+   IF HB_ISARRAY( s_aHf ) .AND. Len( s_aHf ) >= FS_HASEL
+      aSt[ FS_FIND ] := iif( ValType( s_aHf[ FS_FIND ] ) == "C", s_aHf[ FS_FIND ], "" )
+      aSt[ FS_REPL ] := iif( ValType( s_aHf[ FS_REPL ] ) == "C", s_aHf[ FS_REPL ], "" )
+      FOR i := 1 TO 6
+         aSt[ FS_CASE + i - 1 ] := ( ValType( s_aHf[ FS_CASE + i - 1 ] ) == "L" .AND. ;
+                                     s_aHf[ FS_CASE + i - 1 ] )
       NEXT
    ENDIF
    aSt[ FS_HASEL ] := ( ValType( lHasSel ) == "L" .AND. lHasSel )
@@ -15471,15 +15492,33 @@ FUNCTION HcFindHist( aList, cText )
    ENDIF
 RETURN aNew
 
-/* S10: what the dialog was left with is what it reopens with: the SIX
- * CHECKBOXES (S16 removed the query/replacement memory with the history).
+/* S10/S19: what the dialog was left with is what it reopens with WHILE the
+ * screen is open: the TWO TEXTS and the SIX CHECKBOXES (S19 superseded the
+ * "checkboxes only" of S16; the history drop-down of S10 is still gone). The
+ * answer is a NEW array, never the caller's (trap 67: arrays are references),
+ * and the message is left out because it belongs to the action, not to the form.
  * Nothing goes to disk. */
-STATIC PROCEDURE HcFindSaveState( aSt )
-   LOCAL i, aChk := {}
+PROCEDURE HcFindSaveState( aSt )
+   LOCAL i, aNew
+   IF ! HB_ISARRAY( aSt ) .OR. Len( aSt ) < FS_HASEL
+      RETURN
+   ENDIF
+   aNew := { "", "", .F., .F., .F., .F., .F., .T., .F., "" }
+   aNew[ FS_FIND ] := iif( ValType( aSt[ FS_FIND ] ) == "C", aSt[ FS_FIND ], "" )
+   aNew[ FS_REPL ] := iif( ValType( aSt[ FS_REPL ] ) == "C", aSt[ FS_REPL ], "" )
    FOR i := 1 TO 6
-      AAdd( aChk, ( ValType( aSt[ FS_CASE + i - 1 ] ) == "L" .AND. aSt[ FS_CASE + i - 1 ] ) )
+      aNew[ FS_CASE + i - 1 ] := ( ValType( aSt[ FS_CASE + i - 1 ] ) == "L" .AND. ;
+                                    aSt[ FS_CASE + i - 1 ] )
    NEXT
-   s_aHfChk := aChk
+   s_aHf := aNew
+RETURN
+
+/* S19: the box forgets EVERYTHING. It is called when the view/edit screen is
+ * entered - so an early return of the screen can never leave a stale memory
+ * behind - and when it is left, which is the moment the user asked for ("esta
+ * memoria se debe borrar cuando salgo del view/edit de ese archivo"). */
+PROCEDURE HcFindForget()
+   s_aHf := NIL
 RETURN
 
 /* S86: the next focus stop in 1..FD_STOP_MAX, wrapping in both directions and
@@ -16581,7 +16620,13 @@ FUNCTION HcFindTop( nLine, nTop, nVis, nLines, nTextRow )
    nTop  := iif( ValType( nTop ) == "N", Int( nTop ), 1 )
    nMax  := Max( 1, nLines - nVis + 1 )
    nTop  := Max( 1, Min( nTop, nMax ) )
-   nTop  := Min( nTop, nLine )      /* the line itself has to be in the window */
+   /* the line itself has to be IN the window, and with the LEAST movement - the
+    * rule of the navigation keys, HcCaretTop(). `Min( nTop, nLine )` only
+    * brought the window back when the line was ABOVE it, so a match far BELOW
+    * left the window where it was and the hit stayed off screen: searching a
+    * text at the end of a long file seemed to find nothing at all (reported by
+    * the user, and what `HcFindTop` says it does was never true for that case). */
+   nTop  := HcCaretTop( nTop, nLine, nLines, nVis )
    nRow  := nLine - nTop
    IF nTextRow + nRow >= FD_T .AND. nTextRow + nRow <= FD_B .AND. FD_T - 1 > nTextRow
       nWant := nLine - ( FD_T - 1 - nTextRow )
