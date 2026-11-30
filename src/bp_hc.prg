@@ -496,6 +496,11 @@ STATIC s_lHcHookSource := .F.
 /* hook copy of the stroke Inkey() already consumed, if it arrives later: it is
  * dropped ONCE instead of being appended a second time */
 STATIC s_cHcHookDrop := ""
+/* S146 of odd/tasks/browse-view-find.md: what the find box of the Browse view
+ * was left with - the query and the three options (HFR_TEXT, HFR_WORD,
+ * HFR_CASE, HFR_BACK) - so opening it again resumes where it was. Session
+ * state only: nothing goes to a file. */
+STATIC s_aDbfFind := { "", .F., .F., .F. }
 /* stems (name without path or extension, upper case) of the *.DBF files that
  * are OPEN in a work area of hwBro: the panel shows them in UI_C_PICKED. It
  * is rebuilt on every full repaint with CoreAreas(), so the file manager
@@ -1476,6 +1481,19 @@ FUNCTION BpHcScreen()
             lFull := .T.
          ENDIF
 
+      /* S1/S2 of commander-key-nav.md: Ctrl-PgUp / Ctrl-PgDn walk the cursor
+       * TEN rows up / down the listing. The arithmetic is the pure
+       * HcPanelStep() and the movement is the SAME HcCursorMove() the page
+       * keys above use, so a SHIFT+ chord still sweeps the marks of the rows
+       * it crosses. A TREE panel keeps its old behaviour on purpose (L5): the
+       * request speaks of the file listing and the tree cursor is HC_P_TSEL. */
+      CASE ! aP[ HC_P_TREE ] .AND. ;
+           ( nKey == K_CTRL_PGUP .OR. nKey == K_CTRL_PGDN )
+         IF HcCursorMove( aP, HcPanelStep( nKey, Len( aP[ HC_P_LIST ] ), aP[ HC_P_SEL ] ), ;
+                          lShKey, lShRun )
+            lFull := .T.
+         ENDIF
+
       /* S1 of odd/tasks/hc-file-search.md: `Ctrl-F` opens the File search. In
        * this driver Ctrl-F arrives as the CODE 6, which inkey.ch calls K_END AND
        * K_CTRL_F at the same time (measured, AGENTS trap 37), so the CTRL bit is
@@ -1486,6 +1504,22 @@ FUNCTION BpHcScreen()
       CASE HcSearchKey( nKey, nShift )
          HcSearch()
          lFull := .T.
+
+      /* S3/S4 of commander-key-nav.md: Ctrl-Home / Ctrl-End jump to the first /
+       * last row of the LISTING, and they deliberately do NOT go through
+       * HcCmdCaret(): with a command line in use Home/End belong to the line
+       * (the cases below), but the whole point of the chord is that the list
+       * still jumps. That is why these two sit BEFORE K_HOME/K_END. A TREE
+       * panel keeps its old behaviour (L5). */
+      CASE ! aP[ HC_P_TREE ] .AND. nKey == K_CTRL_HOME
+         IF HcCursorMove( aP, 1, lShKey, lShRun )
+            lFull := .T.
+         ENDIF
+
+      CASE ! aP[ HC_P_TREE ] .AND. nKey == K_CTRL_END
+         IF HcCursorMove( aP, Len( aP[ HC_P_LIST ] ), lShKey, lShRun )
+            lFull := .T.
+         ENDIF
 
       CASE nKey == K_HOME
          IF HcCmdCaret( aP, 0 )
@@ -3442,18 +3476,50 @@ STATIC PROCEDURE HcShellOpen( cFile )
    ENDIF
 RETURN
 
-/* S81: run a confirmed script with the PANEL DIRECTORY as the current
- * directory, so the relative paths inside it (a `copy x.txt`, a `python
- * tool.py`, a `call build.bat`) resolve where the user is looking and not where
- * hwBro happened to be started from. The process directory is put back right
- * after, so nothing else of the program changes; a panel directory that no
- * longer exists simply runs from the current one. */
-STATIC PROCEDURE HcRunScript( cFile, cDir )
-   LOCAL cOld := CurDir()
-   IF ! Empty( cDir ) .AND. hb_DirExists( cDir )
-      DirChange( cDir )
+/* The directory a launch of this panel starts from: the panel directory when it
+ * is still a directory on this disk, and "" otherwise (a linked panel, a zip, a
+ * folder that went away), which leaves the current one in place. Pure, so the
+ * rule is the same for a script and for the command line and can be pinned by
+ * the headless bank. */
+FUNCTION HcRunDir( cDir )
+   IF ValType( cDir ) != "C" .OR. Len( cDir ) < 1
+      RETURN ""
    ENDIF
-   hb_run( Chr( 34 ) + cFile + Chr( 34 ) )
+   IF ! hb_DirExists( cDir )
+      RETURN ""
+   ENDIF
+RETURN cDir
+
+/* S81: run something for this panel with the PANEL DIRECTORY as the current
+ * directory, so the relative paths inside it (a `copy x.txt`, a `python
+ * tool.py`, a `call build.bat`, and a bare `cmd`) resolve where the user is
+ * looking and not where hwBro happened to be started from. `lShell` runs the
+ * text through the command interpreter (the command line); otherwise cWhat is a
+ * FILE, and it is launched with the program's own ShellExecute path
+ * (HcShellOpen), which starts it as a separate process. MEASURED (S6 of
+ * commander-key-nav.md): `hb_run()` is what ENDED hwBro in this GUI build when
+ * the target was a .exe - the program closed and the file never ran - so it is
+ * not used for a file any more. The child inherits the directory at launch
+ * time, so the process directory is put back right after; a panel directory
+ * that no longer exists simply runs from the current one. */
+STATIC PROCEDURE HcRunAt( cWhat, cDir, lShell )
+   LOCAL cOld, cHere := HcRunDir( cDir )
+   /* MEASURED (S6 of commander-key-nav.md): the file branch used to be called
+    * WITHOUT this third argument, and `IF lShell` over a NIL raises "Argument
+    * error: conditional" - which is what closed hwBro instead of running the
+    * file (AGENTS trap 59 family). A missing or non-logical flag means "file". */
+   IF ValType( lShell ) != "L"
+      lShell := .F.
+   ENDIF
+   cOld := CurDir()
+   IF ! Empty( cHere )
+      DirChange( cHere )
+   ENDIF
+   IF lShell
+      hb_processRun( hb_GetEnv( "COMSPEC" ) + " /c " + cWhat )
+   ELSE
+      HcShellOpen( cWhat )
+   ENDIF
    IF ! Empty( cOld )
       DirChange( cOld )
    ENDIF
@@ -3505,8 +3571,19 @@ STATIC FUNCTION HcEnterEntry()
       ENDIF
    CASE HcEnterKind( aE[ HC_E_NAME ] ) == HC_ENTER_RUN
       IF UiConfirm( "Run this file?" + hb_eol() + cFull, BP_APPNAME )
-         /* S81: with the directory of THIS panel as the current directory */
-         HcRunScript( cFull, aP[ HC_P_DIR ] )
+         /* S81: with the directory of THIS panel as the current directory.
+          * S6 of commander-key-nav.md: a launch that fails must NEVER reach
+          * BpFatal() - that closed hwBro instead of running the file - so the
+          * branch is guarded exactly like its twin HcRunCmd(). Harbour forbids
+          * a RETURN inside a SEQUENCE, and the DO CASE below has to go on, so
+          * the failure only reports. HcShellOpen() already says what happened
+          * when ShellExecute itself fails; this RECOVER is the backstop for the
+          * Directory change and for the shell call of the other branch. */
+         BEGIN SEQUENCE WITH {| e | Break( e ) }
+            HcRunAt( cFull, aP[ HC_P_DIR ], .F. )
+         RECOVER
+            UiErr( "Cannot run this file:" + hb_eol() + cFull, BP_APPNAME )
+         END SEQUENCE
       ENDIF
    OTHERWISE
       HcShellOpen( cFull )
@@ -6214,9 +6291,12 @@ STATIC PROCEDURE HcRunCmd( aP )
    cFull := HcJoinPath( aP[ HC_P_DIR ], c )
    BEGIN SEQUENCE WITH {| e | Break( e ) }
       IF hb_vfExists( cFull )
-         hb_run( Chr( 34 ) + cFull + Chr( 34 ) )
+         HcRunAt( cFull, aP[ HC_P_DIR ] )
       ELSE
-         hb_processRun( hb_GetEnv( "COMSPEC" ) + " /c " + c )
+         /* the command line runs in the DIRECTORY OF THE ACTIVE PANEL too,
+          * like a script does (S81): a bare `cmd` there used to open its
+          * console in the directory hwBro was started from */
+         HcRunAt( c, aP[ HC_P_DIR ], .T. )
       ENDIF
    RECOVER
       UiErr( "Cannot run:" + hb_eol() + c, BP_APPNAME )
@@ -7502,6 +7582,38 @@ FUNCTION HcPanelKey( nKey, lCmdBusy )
       RETURN nKey
    ENDIF
 RETURN HcKeyAlias( nKey )
+
+/* S1..S4 of odd/tasks/commander-key-nav.md: where the cursor of a panel LISTING
+ * goes for the four Ctrl chords, answered as a 1-based row of that listing.
+ *   Ctrl-PgUp -> ten rows up        Ctrl-PgDn -> ten rows down (the user asked
+ *   Ctrl-Home -> the first row      Ctrl-End -> the last row        for 10)
+ * Any OTHER key answers nSel unchanged, so the caller can ask for a target and
+ * move only when it differs; an empty listing answers nSel too. Otherwise the
+ * answer is clamped to 1..nTotal. PURE: no panel and no disk access, because
+ * HcCursorMove() is STATIC and the headless bank cannot reach it. The tree
+ * panel is not covered on purpose (see L5 of the document): its cursor is
+ * HC_P_TSEL, of another model, and the request speaks of the file listing. */
+FUNCTION HcPanelStep( nKey, nTotal, nSel )
+   LOCAL nTarget
+   IF ValType( nKey ) != "N" .OR. ValType( nTotal ) != "N" .OR. ValType( nSel ) != "N"
+      RETURN 0
+   ENDIF
+   DO CASE
+   CASE nKey == K_CTRL_PGUP
+      nTarget := nSel - 10
+   CASE nKey == K_CTRL_PGDN
+      nTarget := nSel + 10
+   CASE nKey == K_CTRL_HOME
+      nTarget := 1
+   CASE nKey == K_CTRL_END
+      nTarget := nTotal
+   OTHERWISE
+      RETURN nSel
+   ENDCASE
+   IF nTotal < 1
+      RETURN nSel
+   ENDIF
+RETURN Min( Max( 1, nTarget ), nTotal )
 
 /* S42.1/S2: runs the option chosen in the panel. EVERY case calls the routine
  * its KEY calls (HcRunKey(), the Ctrl-C/Ctrl-V branch of the key loop and the
@@ -11341,15 +11453,109 @@ FUNCTION HcFieldText( xVal, aField )
    ENDIF
 RETURN UiValToStr( xVal, aField[ DBF_TYPE ], aField[ DBF_LEN ], aField[ DBF_DEC ] )
 
-/* S68: PURE search of the record browser. aTexts is ONE record with its values
+/* =====================================================================
+ *  S146 (odd/tasks/browse-view-find.md) -- the FIND BOX of the Browse view
+ *
+ *  The read-only record browser used to ask for the text with a UiInput and
+ *  walked the file in TWO passes, wrapping once (the status row said
+ *  `[wrapped]`). The user asked for the options of the original - whole
+ *  words, match case and backwards - and for a search that is NOT cyclic:
+ *  it always goes towards the end (or the beginning) of the file.
+ *
+ *  Three pieces, all PURE and pinneable by the headless bank:
+ *    - DbfIsWordChar()      what counts as a word character of the boundary;
+ *    - DbfFindInFields()    the match of one record, with the two flags;
+ *    - DbfSearchRecords()   the walk, with direction and no-wrap flags;
+ *  plus the box itself (HcFindRecDlg()) and the rules it is painted with.
+ *  The Browse EDIT (bp_core.prg) keeps calling the two functions with the old
+ *  arguments: every flag is optional AT THE END and its default is the
+ *  behaviour of before, so that screen cannot change.
+ * ===================================================================== */
+
+/* S146: the query and the three options of the box. HFR_TEXT..HFR_BACK are the
+ * slots of the state array - the record of s_aDbfFind and the answer of
+ * HcFindRecState() - and the HFR_R_* rows are relative to the top of the box
+ * (HFR_R_HINT is the last painted one, so HFR_BOXH is the frame). */
+#define HFR_TEXT        1   /* the query                                     */
+#define HFR_WORD        2   /* [X] Whole words                               */
+#define HFR_CASE        3   /* [X] Match case                                */
+#define HFR_BACK        4   /* [X] Backwards                                 */
+
+#define HFR_STOP_TEXT   1   /* focus stops: the field, then the three boxes  */
+#define HFR_STOP_WORD   2
+#define HFR_STOP_CASE   3
+#define HFR_STOP_BACK   4
+
+#define HFR_R_FIND      1   /* the field row                                 */
+#define HFR_R_CHK       3   /* the three checkboxes                          */
+#define HFR_R_HINT      5   /* the row of chips                              */
+#define HFR_BOXH        6   /* frame bottom, relative to the top             */
+#define HFR_W           64  /* frame offset from the left: 65 cells painted  */
+#define HFR_COL_L       2   /* left margin of the content                    */
+#define HFR_COL_FLD     ( HFR_COL_L + 6 )   /* where the field starts        */
+#define HFR_FLD_W       40  /* width of the field                            */
+#define HFR_CHK_GAP     3   /* columns between two checkboxes                */
+
+/* S146: .T. when one character is a WORD character for the `Whole words` rule:
+ * a letter, a digit, an underscore or any byte >= 128 (the accents of a Spanish
+ * keyboard arrive there, AGENTS.md trap 47). A space, a punctuation mark and an
+ * empty/NIL argument are not. */
+FUNCTION DbfIsWordChar( c )
+   LOCAL ch
+   IF ValType( c ) != "C" .OR. Len( c ) == 0
+      RETURN .F.
+   ENDIF
+   ch := Left( c, 1 )
+   IF Asc( ch ) >= 128
+      RETURN .T.
+   ENDIF
+RETURN IsAlpha( ch ) .OR. IsDigit( ch ) .OR. ( ch == "_" )
+
+/* S146: the 1-based offset of the first occurrence of cWhat in cHay that obeys
+ * the two flags, 0 when there is none. PURE. Without the flags it is exactly
+ * the comparison of before (`Upper()` on the two sides, plain substring). With
+ * `Whole words` the character BEFORE and the character AFTER the occurrence may
+ * not be a word character; being out of range is a boundary. */
+STATIC FUNCTION DbfFindAt( cHay, cWhat, lWord, lCase )
+   LOCAL nFrom := 1, nHit, nLen, cBef, cAft
+   IF ValType( cHay ) != "C" .OR. ValType( cWhat ) != "C" .OR. Len( cWhat ) == 0
+      RETURN 0
+   ENDIF
+   IF ! ( ValType( lCase ) == "L" .AND. lCase )
+      cHay  := Upper( cHay )
+      cWhat := Upper( cWhat )
+   ENDIF
+   nLen := Len( cWhat )
+   DO WHILE nFrom <= Len( cHay )
+      nHit := At( cWhat, SubStr( cHay, nFrom ) )
+      IF nHit == 0
+         RETURN 0
+      ENDIF
+      nHit += nFrom - 1
+      IF ! ( ValType( lWord ) == "L" .AND. lWord )
+         RETURN nHit
+      ENDIF
+      cBef := iif( nHit > 1, SubStr( cHay, nHit - 1, 1 ), "" )
+      cAft := SubStr( cHay, nHit + nLen, 1 )
+      IF ! DbfIsWordChar( cBef ) .AND. ! DbfIsWordChar( cAft )
+         RETURN nHit
+      ENDIF
+      nFrom := nHit + 1
+   ENDDO
+RETURN 0
+
+/* S146: PURE search of one record. aTexts is ONE record with its values
  * already converted to text with HcFieldText(), which is what the screen paints.
- * The comparison is a case-insensitive SUBSTRING and the answer is the 1-based
- * index of the first field that contains cText, or 0 when none does.
+ * The answer is the 1-based index of the first field that contains cText, or 0
+ * when none does.
  *   nOnlyField > 0  -> look at that field only (F7, the current column)
  *   nOnlyField == 0 -> walk every field (Shift-F7, the whole record)
+ *   lWord           -> `Whole words` (DbfIsWordChar() on both boundaries)
+ *   lCase           -> `Match case`; the pair is optional AT THE END, so the
+ *                      Browse edit and the bank keep the old comparison.
  * An empty (or missing) query never matches: the caller cancels with it. */
-FUNCTION DbfFindInFields( aTexts, cText, nOnlyField )
-   LOCAL i, cWhat
+FUNCTION DbfFindInFields( aTexts, cText, nOnlyField, lWord, lCase )
+   LOCAL i, cHay
    DEFAULT nOnlyField TO 0
    IF ! HB_ISARRAY( aTexts ) .OR. ValType( cText ) != "C" .OR. Len( cText ) == 0
       RETURN 0
@@ -11357,14 +11563,14 @@ FUNCTION DbfFindInFields( aTexts, cText, nOnlyField )
    IF ValType( nOnlyField ) != "N" .OR. nOnlyField < 0
       nOnlyField := 0
    ENDIF
-   cWhat := Upper( cText )
    FOR i := 1 TO Len( aTexts )
       IF nOnlyField > 0 .AND. i != nOnlyField
          LOOP
       ENDIF
       /* a value that is not text can never contain the query (memo fields are
        * painted as <memo>, so <memo> is what they are searched as) */
-      IF At( cWhat, Upper( iif( ValType( aTexts[ i ] ) == "C", aTexts[ i ], "" ) ) ) > 0
+      cHay := iif( ValType( aTexts[ i ] ) == "C", aTexts[ i ], "" )
+      IF DbfFindAt( cHay, cText, lWord, lCase ) > 0
          RETURN i
       ENDIF
    NEXT
@@ -11493,50 +11699,532 @@ FUNCTION DbfRecordText( aFld )
    NEXT
 RETURN a
 
-/* S69: the walk of the record search, shared by BOTH browsers. It starts at the
- * record AFTER nFrom and wraps ONCE to the top (the answer carries the note
- * "[wrapped]"); it stops on the first record where DbfFindInFields() answers a
- * field. A record marked as deleted is never a match (with SET DELETED ON it is
- * not even visited, with SET DELETED OFF it is walked and skipped, so the
- * position count is the same one a walk from the top produces).
- * Answers { position, field, note }; position 0 = not found, and then the pointer
- * is left on the record it started from. It only SKIPs: never writes. */
-FUNCTION DbfSearchRecords( aFld, cText, nOnlyField, nFrom )
-   LOCAL aRes := { 0, 0, "" }, nField, n, nPass
+/* S146: the field of the CURRENT record that holds the query, 0 when none. A
+ * record marked as deleted is never a match (with SET DELETED ON it is not even
+ * visited, with SET DELETED OFF it is walked and skipped, so the position count
+ * is the same one a walk from the top produces). */
+STATIC FUNCTION DbfRecHit( aFld, cText, nOnlyField, lWord, lCase )
+   IF Deleted()
+      RETURN 0
+   ENDIF
+RETURN DbfFindInFields( DbfRecordText( aFld ), cText, nOnlyField, lWord, lCase )
+
+/* S69/S146: the walk of the record search, shared by BOTH browsers. It stops on
+ * the first record where DbfFindInFields() answers a field and answers
+ * { position, field, note }; position 0 = not found, and then the pointer is
+ * left on the record it started from. It only SKIPs: never writes.
+ *
+ * The four flags are OPTIONAL AT THE END, and with their defaults the walk is
+ * exactly the one of before (the Browse edit and the bank rely on that):
+ *   lWord  `Whole words` of the match      (default .F.)
+ *   lCase  `Match case` of the match       (default .F.)
+ *   lBack  walk towards the beginning      (default .F. = towards the end)
+ *   lWrap  wrap ONCE and say `[wrapped]`   (default .T.)
+ * The Browse view passes lWrap := .F. (S3: its search is NOT cyclic) and then
+ * only the records after nFrom are walked, or only the ones before it when
+ * lBack; finding nothing answers 0 and arms no note. */
+FUNCTION DbfSearchRecords( aFld, cText, nOnlyField, nFrom, lWord, lCase, lBack, lWrap )
+   LOCAL aRes := { 0, 0, "" }, nField, n, nPass, nRecFrom
    IF ! Used() .OR. ! HB_ISARRAY( aFld )
       RETURN aRes
    ENDIF
+   DEFAULT lWord TO .F.
+   DEFAULT lCase TO .F.
+   DEFAULT lBack TO .F.
+   DEFAULT lWrap TO .T.
    nFrom := Max( 1, nFrom )
-   FOR nPass := 1 TO 2
-      IF nPass == 1
-         HcDbGotoPos( nFrom + 1 )
-         n := nFrom + 1
-      ELSE
-         dbGoTop()
-         n := 1
-      ENDIF
-      DO WHILE ! Eof()
-         IF nPass == 2 .AND. n > nFrom
-            EXIT
+   IF ! lBack .AND. lWrap
+      /* the walk of before: from the record after nFrom to the end and then,
+       * in a second pass, from the top up to and including nFrom */
+      FOR nPass := 1 TO 2
+         IF nPass == 1
+            HcDbGotoPos( nFrom + 1 )
+            n := nFrom + 1
+         ELSE
+            dbGoTop()
+            n := 1
          ENDIF
-         IF ! Deleted()
-            nField := DbfFindInFields( DbfRecordText( aFld ), cText, nOnlyField )
+         DO WHILE ! Eof()
+            IF nPass == 2 .AND. n > nFrom
+               EXIT
+            ENDIF
+            nField := DbfRecHit( aFld, cText, nOnlyField, lWord, lCase )
             IF nField > 0
                aRes := { n, nField, iif( nPass == 2, "[wrapped]", "" ) }
                EXIT
             ENDIF
+            SKIP 1
+            n++
+         ENDDO
+         IF aRes[ 1 ] > 0
+            EXIT
          ENDIF
-         SKIP 1
-         n++
-      ENDDO
-      IF aRes[ 1 ] > 0
-         EXIT
+      NEXT
+   ELSEIF ! lBack
+      /* forward and NEVER wrapping: only the records after nFrom, so the
+       * search always goes towards the end of the file (S3) */
+      HcDbGotoPos( nFrom )
+      SKIP 1
+      IF ! Eof()
+         n := nFrom + 1
+         DO WHILE ! Eof()
+            nField := DbfRecHit( aFld, cText, nOnlyField, lWord, lCase )
+            IF nField > 0
+               aRes := { n, nField, "" }
+               EXIT
+            ENDIF
+            SKIP 1
+            n++
+         ENDDO
       ENDIF
-   NEXT
+   ELSEIF lWrap
+      /* backwards, wrapping once: down to the top and then from the bottom of
+       * the order up to and including the record it started from. The position
+       * of the second pass is resolved from the record number it found, because
+       * the walk comes from the other end. */
+      HcDbGotoPos( nFrom )
+      nRecFrom := RecNo()
+      FOR nPass := 1 TO 2
+         IF nPass == 1
+            IF nFrom <= 1
+               LOOP
+            ENDIF
+            HcDbGotoPos( nFrom - 1 )
+            n := nFrom - 1
+            DO WHILE n >= 1
+               nField := DbfRecHit( aFld, cText, nOnlyField, lWord, lCase )
+               IF nField > 0
+                  aRes := { n, nField, "" }
+                  EXIT
+               ENDIF
+               IF n <= 1
+                  EXIT
+               ENDIF
+               SKIP -1
+               n--
+            ENDDO
+         ELSE
+            IF LastRec() > 0
+               /* backwards AND wrapping: from the bottom of the ORDER up to the
+                * record the search started from. It is COUNTED and not driven
+                * by `! Bof()`, because Bof() is PHYSICAL (AGENTS.md trap 18):
+                * at the first key of an index it stays .F. and the loop would
+                * never end. No caller uses this combination today (the Browse
+                * view always passes lWrap := .F.), but it must not hang. */
+               dbGoBottom()
+               n := HcDbPosFromRec()
+               DO WHILE n >= nFrom
+                  nField := DbfRecHit( aFld, cText, nOnlyField, lWord, lCase )
+                  IF nField > 0
+                     aRes := { n, nField, "[wrapped]" }
+                     EXIT
+                  ENDIF
+                  IF n <= nFrom
+                     EXIT
+                  ENDIF
+                  SKIP -1
+                  n--
+               ENDDO
+            ENDIF
+         ENDIF
+         IF aRes[ 1 ] > 0
+            EXIT
+         ENDIF
+      NEXT
+   ELSE
+      /* backwards and NEVER wrapping: only the records before nFrom (S3) */
+      IF nFrom > 1
+         HcDbGotoPos( nFrom - 1 )
+         n := nFrom - 1
+         DO WHILE n >= 1
+            nField := DbfRecHit( aFld, cText, nOnlyField, lWord, lCase )
+            IF nField > 0
+               aRes := { n, nField, "" }
+               EXIT
+            ENDIF
+            IF n <= 1
+               EXIT
+            ENDIF
+            SKIP -1
+            n--
+         ENDDO
+      ENDIF
+   ENDIF
    IF aRes[ 1 ] == 0
       HcDbGotoPos( nFrom )
    ENDIF
 RETURN aRes
+
+/* S146: the state the box opens with: a NEW array with the query and the three
+ * flags of the session (s_aDbfFind), or the clean one when there is none. PURE
+ * w.r.t. its arguments (it takes none), so the headless bank reaches it. */
+FUNCTION HcFindRecState()
+   LOCAL aSt := { "", .F., .F., .F. }
+   IF ! HB_ISARRAY( s_aDbfFind ) .OR. Len( s_aDbfFind ) < HFR_BACK
+      RETURN aSt
+   ENDIF
+   IF ValType( s_aDbfFind[ HFR_TEXT ] ) == "C"
+      aSt[ HFR_TEXT ] := s_aDbfFind[ HFR_TEXT ]
+   ENDIF
+   aSt[ HFR_WORD ] := ( ValType( s_aDbfFind[ HFR_WORD ] ) == "L" .AND. s_aDbfFind[ HFR_WORD ] )
+   aSt[ HFR_CASE ] := ( ValType( s_aDbfFind[ HFR_CASE ] ) == "L" .AND. s_aDbfFind[ HFR_CASE ] )
+   aSt[ HFR_BACK ] := ( ValType( s_aDbfFind[ HFR_BACK ] ) == "L" .AND. s_aDbfFind[ HFR_BACK ] )
+RETURN aSt
+
+/* S146: what the box was left with, as a NEW array (Harbour arrays are
+ * references, AGENTS.md trap 67), so the next open resumes where it was. It is
+ * session memory: nothing goes to a file. */
+STATIC PROCEDURE HcFindRecSave( aSt )
+   IF ! HB_ISARRAY( aSt ) .OR. Len( aSt ) < HFR_BACK
+      RETURN
+   ENDIF
+   s_aDbfFind := { iif( ValType( aSt[ HFR_TEXT ] ) == "C", aSt[ HFR_TEXT ], "" ), ;
+                   ( ValType( aSt[ HFR_WORD ] ) == "L" .AND. aSt[ HFR_WORD ] ), ;
+                   ( ValType( aSt[ HFR_CASE ] ) == "L" .AND. aSt[ HFR_CASE ] ), ;
+                   ( ValType( aSt[ HFR_BACK ] ) == "L" .AND. aSt[ HFR_BACK ] ) }
+RETURN
+
+/* S146: the next focus stop of the box: the field and the three checkboxes,
+ * wrapping both ways. ONE focus exists at a time, so the walk is a plain ring
+ * and there is nothing to skip (aSt is accepted so the dialog and any future
+ * caller hand the state the same way as HcFindFocusStep()). PURE. */
+FUNCTION HcFindRecFocusStep( nFrom, lBack, aSt )
+   LOCAL n, nDir
+   IF ValType( nFrom ) != "N"
+      nFrom := HFR_STOP_TEXT
+   ENDIF
+   nFrom := Int( nFrom )
+   IF nFrom < HFR_STOP_TEXT .OR. nFrom > HFR_STOP_BACK
+      nFrom := HFR_STOP_TEXT
+   ENDIF
+   nDir := iif( ValType( lBack ) == "L" .AND. lBack, -1, 1 )
+   n := nFrom + nDir
+   IF n > HFR_STOP_BACK
+      n := HFR_STOP_TEXT
+   ENDIF
+   IF n < HFR_STOP_TEXT
+      n := HFR_STOP_BACK
+   ENDIF
+RETURN n
+
+/* S146: what a click on a control of the box means, as { kind, index } with
+ * 1 = the text field and 3 = a checkbox, or NIL (the same shape HcFindClick()
+ * gives the box of the editor). The array is the one HcSyncCtlAt() answers
+ * while the box is painted, so a click and a key cannot point at two different
+ * things. PURE. */
+FUNCTION HcFindRecClick( aCtl )
+   LOCAL cKind, nIdx
+   IF ! HB_ISARRAY( aCtl ) .OR. Len( aCtl ) < 5
+      RETURN NIL
+   ENDIF
+   cKind := aCtl[ 4 ]
+   nIdx  := aCtl[ 5 ]
+   IF ValType( cKind ) != "C" .OR. ValType( nIdx ) != "N"
+      RETURN NIL
+   ENDIF
+   DO CASE
+   CASE cKind == "HFRFLD" .AND. nIdx == 1
+      RETURN { 1, 1 }
+   CASE cKind == "HFRCHK" .AND. nIdx >= 1 .AND. nIdx <= 3
+      RETURN { 3, nIdx }
+   ENDCASE
+RETURN NIL
+
+/* S146: which checkbox a key toggles, 0 when it toggles none. `Alt` is
+ * REQUIRED: a bare letter starts editing the query or does nothing, and `Ctrl`
+ * refuses the whole thing because on a Spanish keyboard AltGr IS Ctrl+Alt
+ * (AGENTS.md trap 38). The letters are W, M and B, the ones their labels mark
+ * (`~W~hole words`, `~M~atch case`, `~B~ackwards`). PURE. */
+FUNCTION HcFindRecHot( nKey, nShift )
+   LOCAL cCh
+   IF ValType( nKey ) != "N"
+      RETURN 0
+   ENDIF
+   nKey := Int( nKey )
+   IF nKey < 32 .OR. nKey > 126
+      RETURN 0
+   ENDIF
+   cCh := Upper( Chr( nKey ) )
+   IF ! ( cCh == "W" .OR. cCh == "M" .OR. cCh == "B" )
+      RETURN 0
+   ENDIF
+   IF ValType( nShift ) != "N"
+      RETURN 0
+   ENDIF
+   IF hb_bitAnd( nShift, HB_GTI_KBD_ALT ) == 0
+      RETURN 0
+   ENDIF
+   IF hb_bitAnd( nShift, HB_GTI_KBD_CTRL ) != 0
+      RETURN 0
+   ENDIF
+   DO CASE
+   CASE cCh == "W"
+      RETURN 1
+   CASE cCh == "M"
+      RETURN 2
+   CASE cCh == "B"
+      RETURN 3
+   ENDCASE
+RETURN 0
+
+/* S146: the title chip says WHICH scope is being searched (S1/S2). With a field
+ * name at hand it is also written, because that is the column the query will be
+ * looked at. */
+STATIC FUNCTION HcFindRecTitle( cScope, cField )
+   IF ValType( cScope ) == "C" .AND. cScope == "RECORD"
+      RETURN " Find in all fields "
+   ENDIF
+   IF ValType( cField ) == "C" .AND. Len( cField ) > 0
+      RETURN " Find in this field: " + Upper( Left( cField, 10 ) ) + " "
+   ENDIF
+RETURN " Find in this field "
+
+/* S146: one checkbox of the box. FLAT on the body of the box -no band of its
+ * own at rest, the state is read from the `[X]`/`[ ]` glyph- and only the FOCUS
+ * paints the yellow of UI_C_LISTSEL. Registered as it is painted, so its click
+ * means the same as its key. The letter goes INSIDE its own label. */
+STATIC PROCEDURE HcFindRecCheck( nRow, nCol, lOn, cLabel, nIdx, lFocus )
+   LOCAL nLab := Len( StrTran( cLabel, "~", "" ) )
+   LOCAL cCol := iif( lFocus, UI_C_LISTSEL, iif( lOn, UI_C_FLATBG, UI_C_BOX ) )
+   LOCAL cHot := iif( lFocus, UI_C_HOTSEL, UI_C_HOT )
+   SetColor( cCol )
+   @ nRow, nCol SAY "[" + iif( lOn, "X", " " ) + "]"
+   UiDrawHot( nRow, nCol + 4, PadR( cLabel, nLab + 2 ), cCol, cHot )
+   SetColor( UI_C_BOX )
+   HcSyncCtlAdd( nRow, nCol, 4 + nLab, "HFRCHK", nIdx )
+RETURN
+
+/* S146: the whole box, painted INSIDE the caller's UiPaintBegin/UiPaintEnd and
+ * with every clickable control registered there. Colours only from bp_def.ch:
+ * body UI_C_BOX, title chip UI_C_CHIP, the input with its own restful
+ * background UI_C_FIELDBG (UI_C_LISTSEL when it has the focus) and the boxes
+ * flat on the body. */
+STATIC PROCEDURE HcFindRecPaint( nT, nL, nR, nB, aSt, nFoc, cTitle )
+   LOCAL nCol
+   UiShadow( nT, nL, nT + nB, nL + nR )
+   UiFillBox( nT, nL, nT + nB, nL + nR, UI_C_BOX )
+   UiFrame( nT, nL, nT + nB, nL + nR, UI_C_BOX, .T. )
+   SetColor( UI_C_CHIP )
+   @ nT, nL + 2 SAY cTitle
+   /* the query: label on the body, the input with its own background. Label and
+    * field are ONE click target, like every form of the program. */
+   SetColor( UI_C_BOX )
+   @ nT + HFR_R_FIND, nL + HFR_COL_L SAY "Find:"
+   SetColor( iif( nFoc == HFR_STOP_TEXT, UI_C_LISTSEL, UI_C_FIELDBG ) )
+   @ nT + HFR_R_FIND, nL + HFR_COL_FLD SAY PadR( Left( aSt[ HFR_TEXT ], HFR_FLD_W ), HFR_FLD_W )
+   HcSyncCtlAdd( nT + HFR_R_FIND, nL + HFR_COL_L, 6 + HFR_FLD_W, "HFRFLD", 1 )
+   /* the three checkboxes of the original, on one row */
+   nCol := nL + HFR_COL_L
+   HcFindRecCheck( nT + HFR_R_CHK, nCol, aSt[ HFR_WORD ], "~W~hole words", 1, ;
+                   nFoc == HFR_STOP_WORD )
+   nCol += 4 + Len( "Whole words" ) + HFR_CHK_GAP
+   HcFindRecCheck( nT + HFR_R_CHK, nCol, aSt[ HFR_CASE ], "~M~atch case", 2, ;
+                   nFoc == HFR_STOP_CASE )
+   nCol += 4 + Len( "Match case" ) + HFR_CHK_GAP
+   HcFindRecCheck( nT + HFR_R_CHK, nCol, aSt[ HFR_BACK ], "~B~ackwards", 3, ;
+                   nFoc == HFR_STOP_BACK )
+   /* the hints, CHAINED from the column the previous chip ended on (the widths
+    * depend on the label: fixed columns put them one on top of the other) */
+   nCol := HcHintKey( nT + HFR_R_HINT, nL + HFR_COL_L, "Tab", "=Next" )
+   nCol := HcHintKey( nT + HFR_R_HINT, nCol, "Enter", "=Find" )
+   nCol := HcHintKey( nT + HFR_R_HINT, nCol, "Esc", "=Cancel" )
+   nCol := HcHintKey( nT + HFR_R_HINT, nCol, "Alt-W/M/B", "=Toggle" )
+   SetColor( UI_C_BOX )
+RETURN
+
+/* S146: the system caret sits in the input when that is the stop with the focus
+ * (on the cell after the last character typed) and is hidden everywhere else.
+ * Called AFTER UiPaintEnd(), which restores the caret it hid while painting. */
+STATIC PROCEDURE HcFindRecCaret( nT, nL, nFoc, aSt )
+   IF nFoc == HFR_STOP_TEXT
+      SetCursor( 1 )
+      DevPos( nT + HFR_R_FIND, nL + HFR_COL_FLD + ;
+              Min( Len( RTrim( aSt[ HFR_TEXT ] ) ), HFR_FLD_W - 1 ) )
+   ELSE
+      SetCursor( 0 )
+   ENDIF
+RETURN
+
+/* S146: the editor of the query. A character typed on the focused field starts
+ * a NEW query (the rule of HcFindEdit in the box of the editor); Enter or Ins
+ * opens the whole text SELECTED, so typing replaces the query of before.
+ * `Tab` / `Shift+Tab` close the field and walk the ring (the form rule), and a
+ * NIL answer is the Esc of the editor, which keeps what the field had. */
+STATIC FUNCTION HcFindRecEdit( nT, nL, cValue, cSeed )
+   LOCAL cOld := cValue, cNew
+   DEFAULT cSeed TO ""
+   IF Len( cSeed ) > 0
+      cValue := Left( cSeed, 1 )
+   ENDIF
+   cNew := UiLineEdit( nT + HFR_R_FIND, nL + HFR_COL_FLD, HFR_FLD_W, cValue, ;
+                       .F., UI_C_LISTSEL, .F., .T., "", "", .T. )
+   IF hb_IsNIL( cNew )
+      RETURN cOld
+   ENDIF
+RETURN cNew
+
+/* S146: the FIND BOX of the Browse view (S2/S4 of browse-view-find.md). It is a
+ * member of the HcAttrDialog() family: geometry derived from the canvas, ONE
+ * UiPaintBegin/UiPaintEnd per change, a 0.05 s wait so the mouse is polled, the
+ * shared control table resolving a click into the very key of the keyboard, the
+ * caret hidden BEFORE the first paint block and the Alt chords read from the
+ * ring of the window hook (AGENTS.md trap 61).
+ *
+ * Answers the state array { query, whole words, match case, backwards } when
+ * `Enter` asks for a search with a non-empty query, or NIL when it was
+ * cancelled (`Esc`, a plain right click, or Enter with nothing typed). The
+ * caller owns the search: it passes the three flags and lWrap := .F. to
+ * DbfSearchRecords() so the walk is NOT cyclic. */
+STATIC FUNCTION HcFindRecDlg( cScope, cField )
+   LOCAL aSt, nFoc, lPaint, lDone, lOk, nKey, nShift, cAltCh, cChord := ""
+   LOCAL nT, nL, nR, nB, cSave, cOldCur, aCtl, aHit, nHot, i, cTitle, cNew
+   aSt := HcFindRecState()
+   nFoc := HFR_STOP_TEXT
+   lPaint := .T.
+   lDone := .F.
+   lOk := .F.
+   cTitle := HcFindRecTitle( cScope, cField )
+   /* the canvas decides: never wider than the box needs, never off screen */
+   nR := Min( HFR_W, Max( 40, MaxCol() + 1 - 6 ) )
+   nB := HFR_BOXH
+   nT := UiFitRow( UiCenterRow( nB + 1 ), nB + 1 )
+   nL := UiFitCol( UiCenterCol( nR ), nR + 1 )
+   /* whatever the hook recorded BEFORE the box opened is not a quick key here */
+   HcAltHookFlush()
+   cOldCur := SetCursor( 0 )
+   cSave := SaveScreen( nT, nL, Min( nT + nB + 1, MaxRow() ), Min( nL + nR + 1, MaxCol() ) )
+   DO WHILE ! lDone
+      IF lPaint
+         UiPaintBegin()
+         HcSyncCtlReset()          /* the clickable controls, rebuilt */
+         HcFindRecPaint( nT, nL, nR, nB, aSt, nFoc, cTitle )
+         UiPaintEnd()
+         /* the caret goes AFTER the paint block, which restores the cursor */
+         HcFindRecCaret( nT, nL, nFoc, aSt )
+         lPaint := .F.
+      ENDIF
+      nKey := Inkey( 0.05 )
+      /* the modifier state of that very key, IMMEDIATELY after Inkey() (this
+       * driver answers the LIVE state, AGENTS.md trap 37) */
+      nShift := HcShiftState()
+      cAltCh := HcHookDrain()
+      IF Len( cAltCh ) > 0
+         nKey   := Asc( Left( cAltCh, 1 ) )
+         nShift := HB_GTI_KBD_ALT
+      ENDIF
+      /* right-click-esc (S1/S2/S7 of right-click-esc.md): a plain right click
+       * cancels the box, the same as Esc */
+      IF nKey == 0 .AND. HcMouseRightClick()
+         nKey := K_ESC
+      ENDIF
+      IF nKey == 0
+         aCtl := HcSyncCtlAt( HcMouseClickRow(), HcMouseClickCol() )
+         /* both are read once, so nothing of the hook leaks into the screen
+          * behind the box (AGENTS.md trap 65) */
+         HcMouseClickDbl()
+         HcMouseWheel()
+         aHit := HcFindRecClick( aCtl )
+         IF ! HB_ISARRAY( aHit )
+            LOOP                   /* a click outside the controls: nothing */
+         ENDIF
+         DO CASE
+         CASE aHit[ 1 ] == 1       /* the field: focus it, or edit it */
+            IF nFoc == HFR_STOP_TEXT
+               nKey := K_INS
+            ELSE
+               nFoc := HFR_STOP_TEXT
+               lPaint := .T.
+               LOOP
+            ENDIF
+         CASE aHit[ 1 ] == 3       /* a checkbox toggles by itself */
+            i := HFR_WORD + aHit[ 2 ] - 1
+            aSt[ i ] := ! ( ValType( aSt[ i ] ) == "L" .AND. aSt[ i ] )
+            nFoc := HFR_STOP_WORD + aHit[ 2 ] - 1
+            lPaint := .T.
+            LOOP
+         ENDCASE
+      ENDIF
+      IF nKey == 0
+         LOOP
+      ENDIF
+      /* S146: an `Alt+<letter>` toggles its box from ANYWHERE in the box -also
+       * over a checkbox- and moves the focus there, so the key and the click
+       * end in the same state */
+      nHot := HcFindRecHot( nKey, nShift )
+      IF nHot > 0
+         i := HFR_WORD + nHot - 1
+         aSt[ i ] := ! ( ValType( aSt[ i ] ) == "L" .AND. aSt[ i ] )
+         nFoc := HFR_STOP_WORD + nHot - 1
+         lPaint := .T.
+         nKey := 0
+      ELSEIF Len( cAltCh ) > 0
+         /* S146: a chord this box does NOT know is dropped, never typed into
+          * the query (AGENTS.md section 6: a chord nobody answers must not
+          * dirty a field) */
+         nKey := 0
+      ENDIF
+      DO CASE
+      CASE nKey == K_ESC
+         lDone := .T.
+      CASE nKey == K_TAB .OR. nKey == K_DOWN .OR. nKey == K_RIGHT
+         nFoc := HcFindRecFocusStep( nFoc, .F., aSt )
+         lPaint := .T.
+      CASE nKey == K_SH_TAB .OR. nKey == K_UP .OR. nKey == K_LEFT
+         nFoc := HcFindRecFocusStep( nFoc, .T., aSt )
+         lPaint := .T.
+      CASE nFoc >= HFR_STOP_WORD .AND. nFoc <= HFR_STOP_BACK .AND. nKey == K_SPACE
+         i := HFR_WORD + nFoc - HFR_STOP_WORD
+         aSt[ i ] := ! ( ValType( aSt[ i ] ) == "L" .AND. aSt[ i ] )
+         lPaint := .T.
+      /* S146: `Enter` on the field -or anywhere else- ASKS FOR THE SEARCH. With
+       * nothing typed there is nothing to search: the box closes and the caller
+       * moves nothing, which is the "empty query cancels" of before. */
+      CASE nKey == K_ENTER
+         IF Len( AllTrim( aSt[ HFR_TEXT ] ) ) > 0
+            lOk := .T.
+         ENDIF
+         lDone := .T.
+      CASE nFoc == HFR_STOP_TEXT .AND. ( nKey == K_INS .OR. ;
+           ( nKey >= 32 .AND. nKey <= 255 ) )
+         cNew := HcFindRecEdit( nT, nL, aSt[ HFR_TEXT ], ;
+                                iif( nKey == K_INS, "", Chr( nKey ) ) )
+         IF ! hb_IsNIL( cNew )
+            aSt[ HFR_TEXT ] := cNew
+         ENDIF
+         /* S146: the Alt chord typed INSIDE the field closes the editor and
+          * lands here, not in the value (the UiAltChord() + HcAltHookFlush()
+          * pattern of HcFindDlg) */
+         cChord := UiAltChord()
+         HcAltHookFlush()
+         /* `Tab` / `Shift+Tab` inside the field walk the ring (the form rule) */
+         IF UiEditExit() == K_TAB
+            nFoc := HcFindRecFocusStep( nFoc, .F., aSt )
+         ELSEIF UiEditExit() == K_SH_TAB
+            nFoc := HcFindRecFocusStep( nFoc, .T., aSt )
+         ENDIF
+         lPaint := .T.
+      ENDCASE
+      /* S146: a chord of the box typed inside the field toggles its box, exactly
+       * like the same chord typed outside. A chord this box does not know runs
+       * nothing at all. */
+      IF ! lDone .AND. Len( cChord ) > 0
+         nHot := HcFindRecHot( Asc( Left( cChord, 1 ) ), HB_GTI_KBD_ALT )
+         cChord := ""
+         IF nHot > 0
+            i := HFR_WORD + nHot - 1
+            aSt[ i ] := ! ( ValType( aSt[ i ] ) == "L" .AND. aSt[ i ] )
+            nFoc := HFR_STOP_WORD + nHot - 1
+            lPaint := .T.
+         ENDIF
+      ENDIF
+   ENDDO
+   RestScreen( nT, nL, Min( nT + nB + 1, MaxRow() ), Min( nL + nR + 1, MaxCol() ), cSave )
+   SetCursor( cOldCur )
+   IF lOk
+      HcFindRecSave( aSt )
+      RETURN aSt
+   ENDIF
+RETURN NIL
 
 /* S68: the work area in which the file is ALREADY open, or 0. CoreAreaByFile()
  * is the program's own test (it compares the base name, which is what makes an
@@ -11749,7 +12437,7 @@ RETURN
 /* the whole screen in ONE paint block (no flicker) */
 STATIC PROCEDURE HcDbDraw( cFile, aFld, nSel, nTop, nPos, cMsg )
    LOCAL nW := MaxCol() + 1, i, nUsedW := 0, nAbs, nRow, nCol1 := HcDbCol1( aFld, nSel )
-   LOCAL cSt, nC, cTit
+   LOCAL cSt, nC, cTit, nJump, nWalked
    cTit := cFile + "   [browse]"
    UiPaintBegin()
    SetColor( UI_C_CHIP )
@@ -11767,11 +12455,30 @@ STATIC PROCEDURE HcDbDraw( cFile, aFld, nSel, nTop, nPos, cMsg )
    NEXT
    SetColor( UI_C_DESKTOP )
    @ DB_RULE, 0 SAY Replicate( BP_LINE_DOUBLE, nW )
-   /* the records, walking from the top of the window */
-   dbGoTop()
-   IF nTop > 1
-      SKIP ( nTop - 1 )
+   /* the records, walking from the top of the window.
+    * T1 of odd/tasks/browse-performance.md: the walk is RELATIVE to the record
+    * the pointer is already on, so reaching the window top costs `nTop - nPos`
+    * SKIPs -- at most one screenful -- and the cost does NOT grow with the size
+    * of the file. The old dbGoTop() + SKIP ( nTop - 1 ) walked the whole order on
+    * every keystroke.
+    *
+    * THE INVARIANT THIS PAINTER RELIES ON (the same one CoreDrawRows() of the
+    * Browse edit spells out): when it is called the record pointer IS on the
+    * current record, nPos, and the tail below leaves it there. Because of that a
+    * caller that moves the pointer or re-shapes the order has to resync nPos/nTop
+    * BEFORE painting -- the old dbGoTop() head used to hide any such caller.
+    * Every path of THIS screen does it (measured, see the Log of
+    * odd/tasks/browse-performance.md): the arrow/wheel/page keys SKIP the pointer
+    * themselves (HcDbMove() and the loops below), Home/Ctrl-PgUp go to dbGoTop(),
+    * End/Ctrl-PgDn to dbGoBottom() + HcDbPosFromRec(), the click and every
+    * jump of the record search call HcDbGotoPos( nPos ), and the menu of the
+    * manager is not reachable from here. A new key that changes the record has to
+    * do the same, or the screen of the next repaint comes out shifted for good. */
+   nJump := nTop - Max( 1, nPos )
+   IF nJump != 0
+      SKIP nJump
    ENDIF
+   nWalked := 0
    FOR nRow := 1 TO DB_VIS
       nAbs := DB_TOP + nRow - 1
       IF Eof()
@@ -11780,11 +12487,22 @@ STATIC PROCEDURE HcDbDraw( cFile, aFld, nSel, nTop, nPos, cMsg )
       ELSE
          HcDbPaintRow( nAbs, aFld, nSel, nCol1, ( nTop + nRow - 1 == nPos ), Deleted() )
          SKIP 1
+         nWalked++
       ENDIF
    NEXT
-   /* the pointer has walked past the window: put it back on the current record,
-    * which is where every navigation and the status row expect it */
-   HcDbGotoPos( Max( 1, nPos ) )
+   /* back to the current record, RELATIVE too: undo the rows the loop walked and
+    * then the rest of the window, both O(1) (a second dbGoTop() + SKIP would walk
+    * the order again). The pointer has to end EXACTLY on nPos: every navigation,
+    * the status row and the searches rely on it. */
+   IF nWalked > 0
+      SKIP -nWalked
+   ENDIF
+   IF nPos != nTop
+      SKIP ( nPos - nTop )
+   ENDIF
+   IF Eof() .AND. LastRec() > 0
+      dbGoBottom()
+   ENDIF
    /* status row: the record counter of the main browser, the current column and
     * the answer of a search (`[wrapped]`, `Not found.`) */
    cSt := " Rec. " + LTrim( Str( RecNo() ) ) + "/" + LTrim( Str( LastRec() ) ) + ;
@@ -11817,7 +12535,7 @@ STATIC PROCEDURE HcDbfBrowse( cFile )
    LOCAL nPrevArea := Select(), nArea := 0, lOpened := .F., cAlias
    LOCAL aFld, nSel := 1, nTop := 1, nPos := 1, nVis := DB_VIS
    LOCAL nKey, nShift := 0, cMode := "", nWheel, lLeave := .F., lDraw := .T., cPrevCur
-   LOCAL cLast := "", cIn, aRes, cMsg := "", i, nOld, oErr
+   LOCAL aRes, cMsg := "", i, nOld, oErr, aFind
    LOCAL aMvD := { 1, 1, .F. }
    LOCAL nMsgPos := 0, nMsgSel := 0
 
@@ -11940,22 +12658,29 @@ STATIC PROCEDURE HcDbfBrowse( cFile )
          lDraw := .T.
 
       /* --- the SEARCH: F7 / Ctrl-F = this field, Shift-F7 / Ctrl-Shift-F =
-       * the whole record (S69). This CASE MUST come before the K_END one
+       * all fields (S69). This CASE MUST come before the K_END one
        * below: K_CTRL_F and K_END are the same code (6) and what keeps End
        * working as End is the CTRL bit, not the order of the CASEs - but a
        * plain End must fall through to K_END, and it does because cMode is
        * empty for it. --- */
       CASE ! Empty( cMode )
-         cIn := UiInput( iif( cMode == "FIELD", "Find in this field:", "Find in the record:" ), ;
-                         cLast, 40 )
-         IF hb_IsNIL( cIn ) .OR. Len( AllTrim( cIn ) ) == 0
-            /* Esc (NIL) or an empty query cancels: nothing moves */
+         /* S146 of browse-view-find.md: the box asks for the query and the
+          * three options of the original (whole words, match case, backwards)
+          * and answers its state array, or NIL when it was cancelled (Esc, a
+          * plain right click, or Enter with nothing typed): then nothing moves.
+          * The walk is handed lWrap := .F., so from here the search is NEVER
+          * cyclic - it only goes towards the end of the file, or towards the
+          * beginning when `Backwards` is checked (S3). The query of the last
+          * search is proposed again by the box's own session memory. */
+         aFind := HcFindRecDlg( cMode, iif( cMode == "FIELD", aFld[ nSel ][ DBF_NAME ], "" ) )
+         IF ! HB_ISARRAY( aFind )
             cMsg := ""
             lDraw := .T.
          ELSE
-            /* the last text is proposed again, so Enter searches the next one */
-            cLast := cIn
-            aRes := DbfSearchRecords( aFld, cIn, iif( cMode == "FIELD", nSel, 0 ), nPos )
+            aRes := DbfSearchRecords( aFld, aFind[ HFR_TEXT ], ;
+                                      iif( cMode == "FIELD", nSel, 0 ), nPos, ;
+                                      aFind[ HFR_WORD ], aFind[ HFR_CASE ], ;
+                                      aFind[ HFR_BACK ], .F. )
             IF aRes[ 1 ] == 0
                /* a NEGATIVE answer is a MODAL BOX, like in the Browse edit:
                 * the note of the status row was too small to be read
@@ -11964,7 +12689,7 @@ STATIC PROCEDURE HcDbfBrowse( cFile )
                UiMsg( "Not found.", BP_APPNAME )
             ELSE
                nPos := aRes[ 1 ]
-               nSel := aRes[ 2 ]
+               nSel := Min( Len( aFld ), aRes[ 2 ] )
                cMsg := aRes[ 3 ]
                HcDbGotoPos( nPos )
                nTop := HcDbTop( nPos, nPos - Int( nVis / 2 ), nVis )
@@ -19011,19 +19736,27 @@ RETURN ""
  *   aNames   names of the entries, in the order the panel shows them
  *   nAnchor  1-based entry the cursor was on when the search started
  *   cPattern text typed so far
+ *   nNoHit   1-based entry to answer when NOTHING matches (optional, at the end)
  * It searches FORWARD from the anchor (the anchor itself is the first
  * candidate, so an entry that still matches does not move the cursor), wraps
  * around the end of the listing and keeps going up to the anchor. Returns the
  * 1-based index to move to, or nAnchor when nothing matches, when the pattern
  * is empty or when the list is empty. The ".." entry never matches and the
- * comparison is a case-insensitive prefix match. */
-FUNCTION HcFindFrom( aNames, nAnchor, cPattern )
+ * comparison is a case-insensitive prefix match.
+ * S5 of commander-key-nav.md: with nNoHit a MISS answers that row instead of the
+ * anchor, so extending the word with a letter that no longer matches leaves the
+ * cursor on the last good match (the panel passes its current row). Without the
+ * parameter - every three-argument call, S13.5/S13.6 included - the answer is
+ * the anchor, exactly as before. */
+FUNCTION HcFindFrom( aNames, nAnchor, cPattern, nNoHit )
    LOCAL n := iif( HB_ISARRAY( aNames ), Len( aNames ), 0 )
    LOCAL nIdx, i, cPat := Upper( cPattern )
+   LOCAL nStay := iif( ValType( nNoHit ) == "N", nNoHit, nAnchor )
    IF n < 1
       RETURN Max( 1, nAnchor )
    ENDIF
    nAnchor := Max( 1, Min( nAnchor, n ) )
+   nStay := Max( 1, Min( nStay, n ) )
    IF Empty( cPat )
       RETURN nAnchor
    ENDIF
@@ -19038,7 +19771,7 @@ FUNCTION HcFindFrom( aNames, nAnchor, cPattern )
          ENDIF
       ENDIF
    NEXT
-RETURN nAnchor
+RETURN nStay
 
 /* names of the listing of a panel, for HcFindFrom() */
 STATIC FUNCTION HcFindNames( aP )
@@ -19048,12 +19781,14 @@ STATIC FUNCTION HcFindNames( aP )
    NEXT
 RETURN a
 
-/* moves the cursor of the panel to the match, always from the same anchor.
- * The arithmetic is guarded: a key that put the module in an unexpected state
- * must not bring the program down (the caller only loses the jump). */
+/* moves the cursor of the panel to the match, always from the same anchor, and
+ * when the word no longer matches anything it STAYS on the row the cursor is
+ * already on (S5 of commander-key-nav.md) instead of snapping back to the
+ * anchor. The arithmetic is guarded: a key that put the module in an unexpected
+ * state must not bring the program down (the caller only loses the jump). */
 STATIC PROCEDURE HcFindApply( aP, nAnchor, cPattern )
    BEGIN SEQUENCE WITH {| e | Break( e ) }
-      HcCursorTo( aP, HcFindFrom( HcFindNames( aP ), nAnchor, cPattern ) )
+      HcCursorTo( aP, HcFindFrom( HcFindNames( aP ), nAnchor, cPattern, aP[ HC_P_SEL ] ) )
    RECOVER
    END SEQUENCE
 RETURN

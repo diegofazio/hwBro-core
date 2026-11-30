@@ -605,7 +605,7 @@ FUNCTION CoreBrowse()
    LOCAL aView, nKey, nPos := 1, nTop := 1, i, nSel := 1, nRows
    LOCAL nLock, nCol1 := 0, nOldPos := 1, nOldTop := 1, nOldSel := 1
    LOCAL lFrame := .T., lRows := .T., lHead := .T., lCurRow := .F.
-   LOCAL cBaseNow := "", aOrd, nOff := 0, nOrd := 0
+   LOCAL cBaseNow := "", aOrd, nOff := 0
    /* S69: the record search (Ctrl-F / Ctrl-Shift-F). nShift is the modifier
     * state of the key just read, cNote the answer of the last search and
     * nMsgPos/nMsgSel the record and column it belongs to. */
@@ -968,41 +968,81 @@ FUNCTION CoreBrowse()
           * screen row are rebuilt from zero there; nothing else to unwind. */
          CoreMouseHook( .F. )
          RETURN NIL
+      /* trap 49 + the invariant of the painters (CoreDrawRows() below, and
+       * odd/tasks/browse-performance.md): every MENU of this screen that can
+       * move the record pointer or RE-SHAPE the order has to put nPos/nTop back
+       * in step with the pointer BEFORE the repaint. CoreDrawRows() walks
+       * RELATIVE to the record the pointer is on, so it can no longer heal a
+       * stale position the way the old dbGoTop() head did; a path that forgets
+       * this leaves the screen shifted for good. CoreAfterMenuRow() keeps the
+       * cursor on the SAME SCREEN ROW (those menus do not navigate on purpose)
+       * and costs ONE walk, per MENU USE and never per keystroke. */
       CASE nKey == K_F1 ; DoMenu( 1 ) ; lFrame := .T.
-      CASE nKey == K_F2 ; DoMenu( 2 ) ; lFrame := .T.
+      CASE nKey == K_F2
+         /* the Database menu can swap the AREA or the BASE, reopen it in the
+          * other mode, and `Create/~M~odify Structure` reopens it on record 1
+          * with the SAME area and alias - so the base check at the top of the
+          * loop does not fire and nPos/nTop survive the trip */
+         nOff := nPos - nTop
+         DoMenu( 2 )
+         aOrd := CoreAfterMenuRow( nOff, nPos )
+         nPos := aOrd[ 1 ] ; nTop := aOrd[ 2 ]
+         lFrame := .T.
       CASE nKey == K_F3
          /* Choosing another tag in Tag Selection changes the order: the original
           * KEEPS the record and its screen row (measured: Rec. 69/400
           * after choosing another index). OrdSetFocus() leaves the pointer on the
-          * first key, so it has to be repositioned. */
+          * first key, so it has to be repositioned.
+          * The resync is UNCONDITIONAL now (it used to be skipped when the ORDER
+          * NUMBER did not change): `Alt-M` of the Tag Selection rebuilds the
+          * index file and `Recre~A~te Index File` rewrites it whole, and both
+          * keep the SAME order number over a different bag and a reopened base. */
          nOff := nPos - nTop
-         nOrd := CoreOrdNo()
          DoMenu( 3 )
-         IF Used() .AND. CoreOrdNo() != nOrd
-            aOrd := CoreReframe( nOff )
-            nPos := aOrd[ 1 ] ; nTop := aOrd[ 2 ]
-         ENDIF
+         aOrd := CoreAfterMenuRow( nOff, nPos )
+         nPos := aOrd[ 1 ] ; nTop := aOrd[ 2 ]
          lFrame := .T.
-      CASE nKey == K_F4 ; DoMenu( 4 ) ; lFrame := .T.
-      CASE nKey == K_F5
-         /* same with <Alt-U> Next Index Order of the AreaSet */
+      CASE nKey == K_F4
+         /* the column menu does not navigate, but it carries the same
+          * `Create/~M~odify Structure` row as the Database menu */
          nOff := nPos - nTop
-         nOrd := CoreOrdNo()
-         DoMenu( 5 )
-         IF Used() .AND. CoreOrdNo() != nOrd
-            aOrd := CoreReframe( nOff )
-            nPos := aOrd[ 1 ] ; nTop := aOrd[ 2 ]
-         ENDIF
+         DoMenu( 4 )
+         aOrd := CoreAfterMenuRow( nOff, nPos )
+         nPos := aOrd[ 1 ] ; nTop := aOrd[ 2 ]
          lFrame := .T.
-      CASE nKey == K_F6 ; DoMenu( 6 ) ; lFrame := .T.
+      CASE nKey == K_F5
+         /* same with <Alt-U> Next Index Order of the AreaSet, and `Range &
+          * ~F~ilter` re-shapes the order itself (SET FILTER), which shifts every
+          * position even when the order keeps its number */
+         nOff := nPos - nTop
+         DoMenu( 5 )
+         aOrd := CoreAfterMenuRow( nOff, nPos )
+         nPos := aOrd[ 1 ] ; nTop := aOrd[ 2 ]
+         lFrame := .T.
+      CASE nKey == K_F6
+         /* WORST of the five (reported: F6, Down x5, Enter, no dialog):
+          * `H~I~de Deleted Recs` only flips SET DELETED, so the ORDER SHRINKS
+          * under a fixed nPos while the pointer stays on the record it was on.
+          * Every later repaint was then off by the number of deleted records
+          * before it and the cursor band landed on no row at all - for good.
+          * The `Alt-D` accelerator of the same toggle was safe because the
+          * accelerator branch below already resyncs. The Database driver row
+          * reopens the base as well. */
+         nOff := nPos - nTop
+         DoMenu( 6 )
+         aOrd := CoreAfterMenuRow( nOff, nPos )
+         nPos := aOrd[ 1 ] ; nTop := aOrd[ 2 ]
+         lFrame := .T.
       CASE nKey == K_F7
          /* S71: EVERY action of the F7 menu moves the RECORD POINTER (Seek,
           * Goto, Locate, skip, Go Top, Go Bottom and the Append Record of the
           * menu). The browser keeps its own position in nPos/nTop, so it has
-          * to be recomputed HERE: CoreDrawRows() starts with dbGoTop() +
-          * SKIP nTop-1 and leaves the pointer back on nPos, so without this the
-          * redraw undid the action before it could be seen (measured: Window
-          * Top/Bottom and the four navigation entries looked dead).
+          * to be recomputed HERE: CoreDrawRows() starts with a RELATIVE
+          * SKIP from the record the pointer is on (it assumes the pointer is
+          * already on nPos, see odd/tasks/browse-performance.md) and leaves it
+          * back on nPos, so without this the redraw undid the action before it
+          * could be seen (measured: Window Top/Bottom and the four navigation
+          * entries looked dead).
           * Go Top pins the current record on the FIRST screen row and Go Bottom
           * on the LAST one; anything else centres it, like a search does. */
          DoMenu( 7 )
@@ -1038,7 +1078,17 @@ FUNCTION CoreBrowse()
          nTop := CoreWindowTop( nPos, aOrd[ 2 ], nRows )
          lFrame := .T.
       CASE nKey == K_SH_F4   ; BpRecCopyField()  ; lFrame := .T.
-      CASE nKey == K_CTRL_F4 ; BpRecPasteField() ; lFrame := .T.
+      CASE nKey == K_CTRL_F4
+         BpRecPasteField()
+         /* pasting into a field of the ACTIVE KEY moves the record inside the
+          * order, so the position and the window are recomputed: the painters
+          * trust that the pointer is on nPos (see CoreDrawRows()) */
+         IF Used() .AND. CoreKeyHas( aView[ nSel ][ 2 ] )
+            aOrd := CorePosTotal()
+            nPos := aOrd[ 1 ]
+            nTop := CoreWindowTop( nPos, aOrd[ 2 ], nRows )
+         ENDIF
+         lFrame := .T.
       CASE nKey == K_SH_F7   ; BpRecCopyRecord() ; lFrame := .T.
       CASE nKey == K_CTRL_F7
          BpRecPasteRecord()
@@ -1355,12 +1405,52 @@ RETURN { nPos, nTotal }
 
 /* U2/S71: after a menu has been used (the F7 key, or any menu opened with a
  * click) the record pointer may be somewhere else and the browser keeps its own
- * position, so both are recomputed here (trap 49). Answer { nPos, nTop }. */
+ * position, so both are recomputed here (trap 49). Answer { nPos, nTop }.
+ * This one RE-CENTRES the window (CoreWindowTop()), which is what the F7 actions
+ * want because they move the record on purpose (Go Top pins it on the first
+ * screen row, Go Bottom on the last). A menu that does NOT navigate on purpose
+ * uses CoreAfterMenuRow() instead, which keeps the cursor where it was. */
 STATIC FUNCTION CoreAfterMenu( nRows )
    LOCAL a := { 1, 1 }
    IF Used()
       a := CorePosTotal()
       a := { a[ 1 ], CoreWindowTop( a[ 1 ], a[ 2 ], nRows ) }
+   ENDIF
+RETURN a
+
+/* trap 49 + the invariant of the painters (CoreDrawRows() below and HcDbDraw()
+ * in bp_hc.prg): a menu that can move the record pointer or RE-SHAPE the order
+ * has to put nPos/nTop back in step with the pointer BEFORE the repaint, because
+ * the painters walk RELATIVE to the record the pointer is on and cannot heal a
+ * stale position any more (the whole point of T1/T2 of
+ * odd/tasks/browse-performance.md). The stale state is not hypothetical: an
+ * order that shrinks under a fixed nPos (SET DELETED, a filter) or a base that a
+ * structure change reopens on record 1 leave the screen shifted FOR EVER, with
+ * no cursor band at all.
+ *
+ * nOff is the screen row the cursor had (nPos - nTop), so the cursor stays on
+ * the SAME ROW: unlike CoreAfterMenu(), this is for the menus that do not
+ * navigate on purpose (F2..F6), and it is what keeps "open a menu on record N,
+ * close it with Esc" leaving the screen byte for byte identical.
+ *
+ * Cost: ONE walk (CorePosTotal()) per MENU USE, never per keystroke. When the
+ * current record has LEFT the order (a filter, `Hide Deleted`, a rebuilt tag)
+ * the walk cannot find it and answers the last visible record; that jump is the
+ * fallback CoreStayPos() exists to avoid, so the position the cursor had is kept
+ * (clamped to the new total) and the pointer is moved there. Answers
+ * { nPos, nTop }. */
+STATIC FUNCTION CoreAfterMenuRow( nOff, nPos )
+   LOCAL a := { 1, 1 }, nRec := 0, nKeep
+   IF Used()
+      nRec := RecNo()
+      a := CorePosTotal()
+      IF RecNo() != nRec
+         /* the record left the order under the cursor: stay where it was */
+         nKeep := Max( 1, Min( nPos, a[ 1 ] ) )
+         CoreGotoPos( nKeep )
+         a := { nKeep, a[ 1 ] }
+      ENDIF
+      a := { a[ 1 ], Max( 1, a[ 1 ] - nOff ) }
    ENDIF
 RETURN a
 
@@ -1964,12 +2054,45 @@ STATIC FUNCTION CoreRowColor()
    ENDIF
 RETURN iif( lCond, CoreColorColor(), UI_C_REC )
 
-/* record rows [nFrom..nTo]; leaves the pointer on the current record (nPos) */
+/* record rows [nFrom..nTo]; leaves the pointer on the current record (nPos)
+ *
+ * THE INVARIANT THIS PAINTER RELIES ON (trap 49 and T2 of
+ * odd/tasks/browse-performance.md): when it is called, the record pointer is ON
+ * the current record, nPos. That is what makes the walk below RELATIVE - at most
+ * one screenful of SKIPs instead of a dbGoTop() over the whole order - and it is
+ * also why the painter CANNOT heal a stale position any more: the old
+ * dbGoTop() + SKIP ( nTop - 1 ) head hid every caller that moved the pointer or
+ * re-shaped the order without telling the browser.
+ *
+ * SO EVERY PATH THAT MOVES THE POINTER, OR THAT CHANGES WHAT THE ORDER CONTAINS,
+ * HAS TO RESYNC nPos/nTop BEFORE ASKING FOR A PAINT. The ones that do it today:
+ * the F2/F3/F4/F5/F6 menus (CoreAfterMenuRow(), cursor on the same screen row),
+ * the F7/F8 menus, the global accelerators and a click on the menu bar
+ * (CoreAfterMenu(), window re-centred), the dot prompt F9 (CoreReframe()), the
+ * base/area swap check at the top of CoreBrowse() (GO TOP + nPos := nTop := 1),
+ * the arrows and the wheel (CoreMoveUp()/CoreMoveDown()/CoreWheelMove(), which
+ * move the pointer themselves), PgUp/PgDn and Home/End/Ctrl-PgUp/Ctrl-PgDn (they
+ * SKIP the pointer first), the searches (DbfSearchRecords() leaves the pointer
+ * on the match), the click and the right-click (CoreGotoPos()), Enter and the
+ * double click (CoreEditCellNow() -> CorePosFromRec() when the key changed),
+ * Ins (CoreAppend() + CorePosFromRec()) and Del/Recall (CoreStayPos() /
+ * CoreReframe()), and the record shortcuts that WRITE a value into a field of
+ * the active key (Ctrl-F4 paste field, Ctrl-F7 paste record: they recompute the
+ * position when the key is affected). A new path that repaints without one of
+ * these is a bug. */
 STATIC FUNCTION CoreDrawRows( aView, nTop, nPos, nSel, nRows, nLock, nCol1, nFrom, nTo )
-   LOCAL nRow, nDrawn := 0, nCur, cRowClr
+   LOCAL nRow, nDrawn := 0, nCur, cRowClr, nJump
 
-   dbGoTop()
-   SKIP ( nTop - 1 )
+   /* T2 of odd/tasks/browse-performance.md: RELATIVE walk. The pointer is
+    * already on the current record (nPos) - that is the invariant of this
+    * screen, and the tail of this function puts it back there - so the window
+    * top is only `nTop - nPos` SKIPs away: at most one screenful, and never the
+    * whole order. The old dbGoTop() + SKIP ( nTop - 1 ) walked the file on
+    * every page, every window scroll and every End. */
+   nJump := nTop - Max( 1, nPos )
+   IF nJump != 0
+      SKIP nJump
+   ENDIF
    FOR nRow := 1 TO nRows
       IF Eof()
          EXIT
@@ -1988,7 +2111,9 @@ STATIC FUNCTION CoreDrawRows( aView, nTop, nPos, nSel, nRows, nLock, nCol1, nFro
       NEXT
    ENDIF
    /* leave the pointer on the current record: that way the navigation SKIPs and the
-    * Eof() checks stay correct */
+    * Eof() checks stay correct. RELATIVE as well, and for the same reason: the
+    * loop left the pointer on the row after the last painted one, so undoing the
+    * rows it walked and moving to the cursor row are O(rows), not O(records). */
    IF nDrawn > 0
       nCur := nPos - nTop + 1
       nCur := Max( 1, Min( nCur, nDrawn ) )
