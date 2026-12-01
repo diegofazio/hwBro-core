@@ -29,12 +29,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "hwBro"
             VALUE "FileDescription",  "hwBro - reconstruccion nativa de BroPlus 3.00"
-            VALUE "FileVersion",      "3.22"
+            VALUE "FileVersion",      "3.23"
             VALUE "InternalName",     "hwbro"
             VALUE "LegalCopyright",   "hwBro"
             VALUE "OriginalFilename", "hwbro.exe"
             VALUE "ProductName",      "hwBro"
-            VALUE "ProductVersion",   "3.22"
+            VALUE "ProductVersion",   "3.23"
         END
     END
     BLOCK "VarFileInfo"

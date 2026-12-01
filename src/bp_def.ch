@@ -323,7 +323,7 @@
 #define BP_LINE_SINGLE  Chr( 196 )   /* ─ */
 #define BP_LINE_DOUBLE  Chr( 205 )   /* ═ */
 
-#define BP_VERSION      "3.22"
+#define BP_VERSION      "3.23"
 #define BP_APPNAME      "hwBro"
 
 /* ---- code files of the Harbour Commander viewer/editor (S78..S80) ---------
@@ -517,11 +517,28 @@
 #define SMX_ERR        13       /* the message row is an error (red)        */
 #define SMX_MAX        13
 
+/* S147: the ceiling of EVERY whole-file read of the clone - the text viewer,
+ * the text editor, the hex dump and the File search. It is ONE number here so
+ * the four screens cannot drift apart: FS_LIM_FILE, HE_MAXSIZE and HX_MAXSIZE
+ * all point at it. What is measured with it (MSVC x64, see
+ * _reversing/read-limit-probe/): a 64 MiB text file opens in ~0.5 s and leaves
+ * the process at ~250 MB of working set, because the buffer is still "the whole
+ * file in memory" (a paged read is the real fix for anything bigger). */
+#define HC_LIM_FILE   ( 64 * 1024 * 1024 )
+
+/* S147: the Compare screen does NOT inherit that number on purpose. It holds
+ * BOTH files plus the rows of the diff, and its anchor/LCS walk is quadratic in
+ * the worst case (two big files with a lot of differences), so it keeps the
+ * 4 MiB it always had: the request was the viewer/editor, and a wider ceiling
+ * here would be a new way to freeze the screen. The bank pins that it stays
+ * apart, so nobody "unifies" the three defines by accident. */
+#define HC_CMP_LIMIT  ( 4 * 1024 * 1024 )
+
 /* the limits of a search (S8/S9): a file bigger than the first one is skipped
  * and counted apart (the same cap the text viewer uses), FS_LIM_FILES files are
  * visited at most and FS_LIM_RES results are listed at most; when a cap cuts
  * the search short the screen says so instead of pretending it finished. */
-#define FS_LIM_FILE   ( 4 * 1024 * 1024 )
+#define FS_LIM_FILE   HC_LIM_FILE
 #define FS_LIM_FILES  20000
 #define FS_LIM_RES    2000
 

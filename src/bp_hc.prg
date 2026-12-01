@@ -188,11 +188,12 @@ REQUEST HB_CODEPAGE_ESISO
 #define HE_STATUS  ( UiRows() - 3 )      /* position/modified (41)         */
 #define HE_KEYS    ( UiRows() - 2 )      /* first hint row (42)            */
 #define HE_KEYS2   ( UiRows() - 1 )      /* second hint row (43)           */
-/* largest file the viewer/editor accepts (a text buffer of this size is
- * already ~100k lines; a binary or huge file is refused with a message) */
-#define HE_MAXSIZE ( 4 * 1024 * 1024 )
+/* largest file the viewer/editor accepts: the ONE ceiling of bp_def.ch
+ * (HC_LIM_FILE), shared with the hex dump and the File search (S147). It is
+ * still a whole-file buffer, so the number is a memory budget, not a disk one. */
+#define HE_MAXSIZE HC_LIM_FILE
 /* head of the file HcCdpDetect() looks at (S1 of hc-codepage.md): 256 KiB is
- * enough for the verdict and keeps the open of a 4 MB file cheap */
+ * enough for the verdict and keeps the open of a big file cheap */
 #define HC_CDP_SAMPLE ( 256 * 1024 )
 
 /* ---- session tabs of the Text editor (odd/tasks/hc-editor-tabs.md) ----
@@ -5792,7 +5793,7 @@ RETURN i > Len( cMask )
  * middle are KEPT and the newline that ends the file does not add an extra
  * empty line. An empty text is one empty line (a file always has a line). */
 FUNCTION HcSplitLines( cText )
-   LOCAL a := {}, c, n
+   LOCAL c
    IF ValType( cText ) != "C"
       RETURN { "" }
    ENDIF
@@ -5802,19 +5803,16 @@ FUNCTION HcSplitLines( cText )
       c := Left( c, Len( c ) - 1 )
    ENDIF
    IF Empty( c )
-      AAdd( a, "" )
-      RETURN a
+      RETURN { "" }
    ENDIF
-   DO WHILE .T.
-      n := At( Chr( 10 ), c )
-      IF n == 0
-         EXIT
-      ENDIF
-      AAdd( a, Left( c, n - 1 ) )
-      c := SubStr( c, n + 1 )
-   ENDDO
-   AAdd( a, c )
-RETURN a
+   /* S147: ONE scan. The loop this replaces cut with SubStr( c, n + 1 ) on
+    * every line, so it copied the whole tail once per line: MEASURED 2686 ms
+    * for a 1 MiB file with 14,000 lines, which extrapolates to ~2.7 HOURS for
+    * 64 MiB - the old ceiling hid it, and raising the ceiling without this
+    * would have turned `File too large` into a frozen window. hb_ATokens() with
+    * the third argument .F. keeps the EMPTY fields, so a blank line is still a
+    * line and HcSplitLines( HcJoinLines( a ) ) still gives `a` back. */
+RETURN hb_ATokens( c, Chr( 10 ), .F. )
 
 /* array of lines -> text with the line separator of this OS (CRLF on
  * Windows), every line terminated: that is what upstream writes and what makes
@@ -6020,6 +6018,35 @@ STATIC FUNCTION HcSizeText( nSize )
       RETURN "0"
    ENDIF
 RETURN LTrim( Str( nSize ) )
+
+/* S147: a size in the units a person reads - MiB from 1 MiB up, KiB below. The
+ * viewer's `File too large` message and the hex dump's `[first <n>]` note come
+ * from here, so the number written on screen can never disagree with the
+ * ceiling that is really enforced (HC_LIM_FILE of bp_def.ch). The MiB figure is
+ * ROUNDED, so a 5,179 KiB file reads `5 MiB` instead of a five digit number.
+ * PURE, so the headless bank pins it. */
+FUNCTION HcLimitText( nBytes )
+   LOCAL n
+   IF ValType( nBytes ) != "N" .OR. nBytes <= 0
+      RETURN "0 KiB"
+   ENDIF
+   IF nBytes >= 1024 * 1024
+      n := Int( ( nBytes + 524288 ) / ( 1024 * 1024 ) )
+      RETURN LTrim( Str( n ) ) + " MiB"
+   ENDIF
+RETURN LTrim( Str( Int( ( nBytes + 512 ) / 1024 ) ) ) + " KiB"
+
+/* S147: the two figures of a `File too large` message. HcLimitText() ROUNDS the
+ * MiB, so a file a few bytes over the ceiling would be written exactly like the
+ * ceiling (`(64 MiB, limit 64 MiB)`, two different numbers spelled the same).
+ * When the rounded size says the same as the limit, the size goes in BYTES: the
+ * message always lets the two figures be told apart. PURE. */
+FUNCTION HcSizeVsLimit( nSize, nLimit )
+   LOCAL c := HcLimitText( nSize )
+   IF nSize > 0 .AND. c == HcLimitText( nLimit )
+      RETURN LTrim( Str( nSize ) ) + " bytes"
+   ENDIF
+RETURN c
 
 /* S41: the bytes of the marked entries of a panel listing. A marked DIRECTORY
  * adds NOTHING (its size is not the size of what it holds, and the user asked
@@ -11040,7 +11067,7 @@ RETURN
 #define HX_OFFW     10                        /* "00000000  "             */
 #define HX_MINCOLS  8
 #define HX_MAXCOLS  32
-#define HX_MAXSIZE  ( 4 * 1024 * 1024 )       /* what the viewer will read */
+#define HX_MAXSIZE  HC_LIM_FILE               /* what the viewer will read */
 
 /* S61: bytes per row for the canvas in use: the offset column, three cells per
  * byte, two of air and one ASCII cell per byte have to fit in the width */
@@ -11167,9 +11194,16 @@ FUNCTION HcIsBinaryFile( cFile )
     * byte still turns it down */
 RETURN HcIsBinaryText( cData, HcIsTextExt( cFile ) )
 
-/* the whole file for the viewer, up to HX_MAXSIZE: { lOk, cData, cError } */
-STATIC FUNCTION HcReadBytes( cFile )
+/* the whole file for the viewer, up to HX_MAXSIZE (or `nLimit`): the read is
+ * TRUNCATED at the ceiling, never refused, and the screen says so with
+ * `[first <n>]`. { lOk, cData, cError }; the ceiling is a parameter so the
+ * headless bank can pin the rule with a few bytes instead of a 64 MiB fixture. */
+FUNCTION HcReadBytes( cFile, nLimit )
    LOCAL hIn, nSize, cData
+   DEFAULT nLimit TO HX_MAXSIZE
+   IF ValType( nLimit ) != "N" .OR. nLimit <= 0
+      nLimit := HX_MAXSIZE
+   ENDIF
    IF ! hb_vfExists( cFile )
       RETURN { .F., "", "File not found:" + hb_eol() + cFile }
    ENDIF
@@ -11178,7 +11212,7 @@ STATIC FUNCTION HcReadBytes( cFile )
       RETURN { .F., "", "Cannot open " + cFile + ;
                           " (error " + LTrim( Str( FError() ) ) + ")" }
    ENDIF
-   nSize := Min( HX_MAXSIZE, Max( 0, hb_vfSize( cFile ) ) )
+   nSize := Min( nLimit, Max( 0, hb_vfSize( cFile ) ) )
    cData := Space( nSize )
    IF nSize > 0
       nSize := FRead( hIn, @cData, nSize )
@@ -11211,10 +11245,27 @@ STATIC PROCEDURE HcHexPaintRow( nAbs, nOff, cChunk, nMFrom, nMTo )
 RETURN
 
 /* the whole hex screen in ONE paint block (no flicker) */
+/* S147: the note that says the dump was CUT. It is decided on the size of the
+ * FILE, never on the length of the buffer: HcReadBytes() clamps at the ceiling,
+ * so `Len( cData ) > HX_MAXSIZE` can never be true and the note would be dead
+ * code that silently truncates a big binary (the trap the independent
+ * verification caught). PURE, so the headless bank pins both halves. */
+FUNCTION HcHexNoteText( nSize )
+   IF ValType( nSize ) != "N" .OR. nSize <= HX_MAXSIZE
+      RETURN ""
+   ENDIF
+RETURN "[first " + HcLimitText( HX_MAXSIZE ) + "]"
+
 STATIC PROCEDURE HcHexDraw( cFile, cData, nTop, nCur, nMFrom, nMTo, cNote )
    LOCAL i, nAbs, nOff, nW := MaxCol() + 1, nCols := HcHexCols()
    LOCAL nRows := HcHexRows( cData, nCols )
    LOCAL cSt, cHex := "", cHdr := "", nC
+   /* the status row says the size of the FILE: with a truncated dump `Len()`
+    * would present the ceiling as if it were the file's size */
+   LOCAL nReal := hb_vfSize( cFile )
+   IF ValType( nReal ) != "N" .OR. nReal < Len( cData )
+      nReal := Len( cData )
+   ENDIF
    UiPaintBegin()
    SetColor( UI_C_CHIP )
    @ HE_TITLE, 0 SAY PadR( Left( cFile + "   [hex]", nW ), nW )
@@ -11240,7 +11291,7 @@ STATIC PROCEDURE HcHexDraw( cFile, cData, nTop, nCur, nMFrom, nMTo, cNote )
    cSt := " Offset(h) " + Upper( hb_NumToHex( ( nTop + nCur - 1 ) * nCols, 8 ) ) + ;
           "/" + Upper( hb_NumToHex( Max( 0, Len( cData ) ), 8 ) ) + ;
           "  Row(" + LTrim( Str( nTop + nCur ) ) + "/" + LTrim( Str( nRows ) ) + ")" + ;
-          "  Size(" + LTrim( Str( Len( cData ) ) ) + ")" + cHex
+          "  Size(" + LTrim( Str( nReal ) ) + ")" + cHex
    IF ! Empty( cNote )
       cSt += "  " + cNote
    ENDIF
@@ -11289,9 +11340,8 @@ STATIC PROCEDURE HcHexScreen( cFile )
    nCols := HcHexCols()
    nRows := HcHexRows( cData, nCols )
    nVis := HX_BOTTOM - HX_TOP + 1
-   IF Len( cData ) >= HX_MAXSIZE
-      cNote := "[first " + LTrim( Str( Int( HX_MAXSIZE / 1024 ) ) ) + " KiB]"
-   ENDIF
+   /* the note is decided on the FILE's size, because cData is already clamped */
+   cNote := HcHexNoteText( hb_vfSize( cFile ) )
    cPrev := SetCursor( 0 )
    DO WHILE ! lLeave
       IF lDraw
@@ -12787,9 +12837,17 @@ STATIC PROCEDURE HcEdit( cFile )
    HcFileScreen( cFile, .T. )
 RETURN
 
-/* reads the file into a line array: { lOk, aLines, cError } */
-STATIC FUNCTION HcReadText( cFile )
+/* reads the file into a line array: { lOk, aLines, cError }. PUBLIC and with
+ * the ceiling as an optional last argument (S147) so the headless bank pins the
+ * rule - `>` and not `>=`, and the message that names size and limit - without
+ * writing a 64 MiB fixture; the viewers call it with one argument and get
+ * HE_MAXSIZE. */
+FUNCTION HcReadText( cFile, nLimit )
    LOCAL nHandle, nSize, nRead, cData
+   DEFAULT nLimit TO HE_MAXSIZE
+   IF ValType( nLimit ) != "N" .OR. nLimit <= 0
+      nLimit := HE_MAXSIZE
+   ENDIF
    IF ! hb_vfExists( cFile )
       RETURN { .F., {}, "File not found:" + hb_eol() + cFile }
    ENDIF
@@ -12800,11 +12858,11 @@ STATIC FUNCTION HcReadText( cFile )
    ENDIF
    nSize := FSeek( nHandle, 0, FS_END )
    FSeek( nHandle, 0, FS_SET )
-   IF nSize > HE_MAXSIZE
+   IF nSize > nLimit
       FClose( nHandle )
       RETURN { .F., {}, "File too large for this screen:" + hb_eol() + cFile + hb_eol() + ;
-                        "(" + LTrim( Str( Int( nSize / 1024 ) ) ) + " KiB, limit " + ;
-                        LTrim( Str( Int( HE_MAXSIZE / 1024 ) ) ) + " KiB)" }
+                        "(" + HcSizeVsLimit( nSize, nLimit ) + ", limit " + ;
+                        HcLimitText( nLimit ) + ")" }
    ENDIF
    cData := Space( Max( 0, nSize ) )
    IF nSize > 0
@@ -18240,7 +18298,7 @@ RETURN Stuff( cLine, nCol + 1, 0, cChar )
  * `[[[[ ...` would otherwise produce an output that grows with the SQUARE of
  * the depth and eat all memory, so the cap is the guard, not a style rule. */
 #define HP_MAXDEPTH 400
-/* and how many lines the answer may have (HE_MAXSIZE / a short line) */
+/* and how many lines the answer may have (HC_LIM_FILE / a short line) */
 #define HP_MAXLINES 400000
 
 /* the state array both formatters share: where the scan stands, the line being
@@ -23878,8 +23936,18 @@ RETURN
 
 /* F5: read both files again and compare (the panels are not touched: this is
  * a read-only screen) */
+/* S3: the reader of the Compare screen. It goes through HcReadText() - so the
+ * encoding and the binary rules are the same ones the viewer uses - but with
+ * ITS OWN ceiling (HC_CMP_LIMIT, S147): the screen holds BOTH files plus the
+ * rows of the diff, and its anchor/LCS walk is quadratic in the worst case.
+ * Without this wrapper the call would inherit HE_MAXSIZE and the tighter
+ * ceiling of HcCmpReadError() would never be reached, because that notice only
+ * runs when this read already failed. */
+FUNCTION HcCmpReadLines( cFile )
+RETURN HcReadText( cFile, HC_CMP_LIMIT )
+
 STATIC PROCEDURE HcCmpReload( st )
-   LOCAL aL := HcReadText( st[ CM_LFILE ] ), aR := HcReadText( st[ CM_RFILE ] )
+   LOCAL aL := HcCmpReadLines( st[ CM_LFILE ] ), aR := HcCmpReadLines( st[ CM_RFILE ] )
    LOCAL nTop := st[ CM_TOP ]
    IF ! aL[ 1 ]
       st[ CM_MSG ] := "Reload failed: cannot read " + hb_FNameNameExt( st[ CM_LFILE ] )
@@ -24447,8 +24515,9 @@ RETURN
 
 /* S3: the notice of a side that cannot be read. The two cases the viewer
  * names (binary and too big) are decided with the SAME rules HcReadText()
- * uses - HE_MAXSIZE and HcIsBinaryText() - so the message never guesses; any
- * other failure keeps the error of the engine. */
+ * uses - HcIsBinaryText() and the ceiling - except that the ceiling here is
+ * HC_CMP_LIMIT, tighter than HE_MAXSIZE on purpose (S147). Any other failure
+ * keeps the error of the engine. */
 STATIC PROCEDURE HcCmpReadError( cFile, cError )
    LOCAL cName := hb_FNameNameExt( cFile ), nSize := 0, nHandle, cData := ""
    IF hb_vfExists( cFile )
@@ -24457,7 +24526,7 @@ STATIC PROCEDURE HcCmpReadError( cFile, cError )
          nSize := 0
       ENDIF
       nSize := Int( nSize )
-      IF nSize > HE_MAXSIZE
+      IF nSize > HC_CMP_LIMIT
          UiMsg( cName + ": file is too large to compare.", "Compare" )
          RETURN
       ENDIF
@@ -24509,12 +24578,12 @@ STATIC PROCEDURE HcCompare()
       UiMsg( "Both sides are the same file.", "Compare" )
       RETURN
    ENDIF
-   aLL := HcReadText( cL )
+   aLL := HcCmpReadLines( cL )
    IF ! aLL[ 1 ]
       HcCmpReadError( cL, aLL[ 3 ] )
       RETURN
    ENDIF
-   aRR := HcReadText( cR )
+   aRR := HcCmpReadLines( cR )
    IF ! aRR[ 1 ]
       HcCmpReadError( cR, aRR[ 3 ] )
       RETURN
@@ -29352,8 +29421,12 @@ RETURN cData
  * hex is the only mode that searches binaries (S7). A file over FS_LIM_FILE is
  * skipped with "File too large" (the caller counts it apart) instead of loading
  * 200 MB. PURE but for the read itself: no screen, no message. */
-FUNCTION HcFsRead( cFile, lHex )
+FUNCTION HcFsRead( cFile, lHex, nLimit )
    LOCAL nHandle, nSize, nRead, cData
+   DEFAULT nLimit TO FS_LIM_FILE
+   IF ValType( nLimit ) != "N" .OR. nLimit <= 0
+      nLimit := FS_LIM_FILE
+   ENDIF
    IF ValType( cFile ) != "C" .OR. Len( cFile ) == 0
       RETURN { .F., "", "File not found" }
    ENDIF
@@ -29369,7 +29442,7 @@ FUNCTION HcFsRead( cFile, lHex )
    IF ValType( nSize ) != "N" .OR. nSize < 0
       nSize := 0
    ENDIF
-   IF nSize > FS_LIM_FILE
+   IF nSize > nLimit
       FClose( nHandle )
       RETURN { .F., "", "File too large" }
    ENDIF
