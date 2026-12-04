@@ -204,6 +204,30 @@ FUNCTION StructInsertRow( aSt, nSel )
    aSt[ nSel ] := { "", "C", 10, 0 }
 RETURN aSt
 
+/* -------------------------------------------------------------------------
+ * StructAppendRow( aSt )
+ *
+ * Append a BLANK field at the END of the structure (the second way of adding
+ * one, next to <Ins>=Insert Row: S1 of odd/tasks/struct-append-field.md). It
+ * is the tail counterpart of StructInsertRow().
+ *
+ * It REFUSES when the last row still has a blank name: stacking blank rows
+ * would only build a structure that StructValidate() rejects with "Blank Field
+ * Name", so <Down> on a blank tail is a no-op (S4). `Empty()` is the test, not
+ * a string comparison (AGENTS.md traps 20 and 46: `Empty()` is also true for
+ * spaces, which is exactly a blank name).
+ *
+ * AAdd() is used on purpose: AIns() does not grow the array here and drops the
+ * last element (trap 27).
+ * Returns .T. when the row was appended.
+ * ------------------------------------------------------------------------- */
+FUNCTION StructAppendRow( aSt )
+   IF Len( aSt ) > 0 .AND. Empty( aSt[ Len( aSt ) ][ 1 ] )
+      RETURN .F.
+   ENDIF
+   AAdd( aSt, { "", "C", 10, 0 } )
+RETURN .T.
+
 FUNCTION StructDeleteRow( aSt, nSel )
    IF Empty( aSt )
       RETURN aSt

@@ -197,6 +197,13 @@ static int      s_nWordKey   = 0;
  * loop drops the Inkey() copy of the same stroke. 1 = pending; read once, then
  * 0 (and W32GOTOKEYRESET() throws it away unread). */
 static int      s_nGoToKey   = 0;
+/* zoom-ctrl-plus-minus.md S2: Ctrl+'+' and Ctrl+'-'. MEASURED on this driver: both
+ * collapse into the Inkey() code 31 (K_CTRL_PGUP, which inkey.ch documents as
+ * "Ctrl-PgUp, Ctrl-Hyphen"), so PRG cannot tell them apart from Ctrl+PgUp - and
+ * the Commander uses Ctrl+PgUp. The keypad ones do arrive alone (398/400), but
+ * the main keyboard is the one everybody has, so the hook is the source. +1 grows
+ * the cell, -1 shrinks it; 0 means nothing pending. */
+static int      s_nZoomKey   = 0;
 static char     s_cAltLast  = 0;         /* last recorded char, upper case    */
 static DWORD    s_dwAltTick = 0;         /* when it was recorded              */
 
@@ -469,6 +476,18 @@ static LRESULT CALLBACK BpMouseProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM
              * that can tell them apart. */
             else if( ( GetKeyState( VK_CONTROL ) & 0x8000 ) && vk == 'D' )
                s_nGoToKey = 1;                 /* Ctrl+D -> go to folder   */
+            /* zoom-ctrl-plus-minus.md S2: the resize chords. Recorded, NOT
+             * consumed, and ALT disqualifies them (on a Spanish keyboard AltGr
+             * is Ctrl+Alt). The keypad keys are here too because they are the
+             * same gesture; PRG never looks at their Inkey() codes. */
+            else if( ( GetKeyState( VK_CONTROL ) & 0x8000 ) &&
+                     ! ( GetKeyState( VK_MENU ) & 0x8000 ) )
+            {
+               if( vk == VK_OEM_PLUS || vk == VK_ADD )
+                  s_nZoomKey = 1;              /* Ctrl+'+' -> bigger cell  */
+               else if( vk == VK_OEM_MINUS || vk == VK_SUBTRACT )
+                  s_nZoomKey = -1;             /* Ctrl+'-' -> smaller cell */
+            }
          }
          break;
 
@@ -868,6 +887,205 @@ HB_FUNC( W32SETGRID )
    hb_retl( HB_TRUE );
 }
 
+/* T2 (S2 of odd/tasks/font-chain-maximize.md): the WORKING AREA of the desktop -
+ * the screen without the task bar - in pixels. UiCellFit() of bp_ui.prg turns it
+ * into the cell that makes the grid fill it, which is how the program opens
+ * "maximized" without breaking the pixel-to-cell mapping of this file.
+ * READ ONLY, one scalar per call: a value returned as an array from this
+ * extension tumbles the process (trap 34). Falls back to the whole screen when
+ * the system does not answer, so the caller always gets usable numbers. */
+HB_FUNC( W32WORKAREAW )
+{
+   RECT r;
+   if( SystemParametersInfoA( SPI_GETWORKAREA, 0, &r, 0 ) && r.right > r.left )
+      hb_retni( ( int ) ( r.right - r.left ) );
+   else
+      hb_retni( GetSystemMetrics( SM_CXSCREEN ) );
+}
+
+HB_FUNC( W32WORKAREAH )
+{
+   RECT r;
+   if( SystemParametersInfoA( SPI_GETWORKAREA, 0, &r, 0 ) && r.bottom > r.top )
+      hb_retni( ( int ) ( r.bottom - r.top ) );
+   else
+      hb_retni( GetSystemMetrics( SM_CYSCREEN ) );
+}
+
+/* the ORIGIN of that area: with the task bar at the top or at the left the useful
+ * part of the screen does not start at 0,0, and BpWinRestore() validates a saved
+ * position against it (S5 of zoom-ctrl-plus-minus.md). */
+HB_FUNC( W32WORKAREAX )
+{
+   RECT r;
+   if( SystemParametersInfoA( SPI_GETWORKAREA, 0, &r, 0 ) && r.right > r.left )
+      hb_retni( ( int ) r.left );
+   else
+      hb_retni( 0 );
+}
+
+HB_FUNC( W32WORKAREAY )
+{
+   RECT r;
+   if( SystemParametersInfoA( SPI_GETWORKAREA, 0, &r, 0 ) && r.bottom > r.top )
+      hb_retni( ( int ) r.top );
+   else
+      hb_retni( 0 );
+}
+
+/* T2 (S2 of odd/tasks/font-chain-maximize.md): the GTWVG window of THIS PROCESS.
+ * BpFindGtWindow() above serves the hook, which wants the window with the focus;
+ * a SIZE has to be measured on our own window, because a second instance of
+ * hwBro (or the original one running in DOSBox) also owns a window of the same
+ * class and its client rect would be measured instead - that is exactly what the
+ * probe of this change caught while another hwBro was open. */
+static BOOL CALLBACK BpOwnWnd( HWND h, LPARAM l )
+{
+   DWORD dwPid = 0;
+   char  szClass[ 64 ];
+
+   GetWindowThreadProcessId( h, &dwPid );
+   if( dwPid != GetCurrentProcessId() )
+      return TRUE;
+   szClass[ 0 ] = 0;
+   GetClassNameA( h, szClass, sizeof( szClass ) );
+   if( strcmp( szClass, "Harbour_WVG_Class" ) != 0 )
+      return TRUE;
+   *( HWND * ) l = h;
+   return FALSE;
+}
+
+static HWND BpFindOwnGtWindow( void )
+{
+   HWND h = NULL;
+   EnumWindows( BpOwnWnd, ( LPARAM ) &h );
+   return h;
+}
+
+/* T2 (S2 of odd/tasks/font-chain-maximize.md): the CLIENT rectangle of our GTWVG
+ * window in pixels, 0 when the window does not exist yet. BpMaxWindow() of
+ * hwbro.prg needs it to check what the driver really built - it answers slightly
+ * less than the cell it was asked for - and to know how much of the desktop the
+ * frame eats. Read only. */
+HB_FUNC( W32CLIENTW )
+{
+   RECT r;
+   HWND h = BpFindOwnGtWindow();
+   if( h == NULL || ! GetClientRect( h, &r ) )
+      hb_retni( 0 );
+   else
+      hb_retni( ( int ) r.right );
+}
+
+HB_FUNC( W32CLIENTH )
+{
+   RECT r;
+   HWND h = BpFindOwnGtWindow();
+   if( h == NULL || ! GetClientRect( h, &r ) )
+      hb_retni( 0 );
+   else
+      hb_retni( ( int ) r.bottom );
+}
+
+/* the OUTER rectangle of our window: WINDOW - CLIENT is the frame the driver
+ * adds around the grid (borders, caption, scroll bars), which is the part of the
+ * desktop the cell arithmetic must not spend on cells. 0 with no window. */
+HB_FUNC( W32WINDOWX )
+{
+   RECT r;
+   HWND h = BpFindOwnGtWindow();
+   if( h == NULL || ! GetWindowRect( h, &r ) )
+      hb_retni( 0 );
+   else
+      hb_retni( ( int ) r.left );
+}
+
+HB_FUNC( W32WINDOWY )
+{
+   RECT r;
+   HWND h = BpFindOwnGtWindow();
+   if( h == NULL || ! GetWindowRect( h, &r ) )
+      hb_retni( 0 );
+   else
+      hb_retni( ( int ) r.top );
+}
+
+/* S3 of odd/tasks/zoom-ctrl-plus-minus.md: put our window at (x, y) without
+ * touching its size. Answers 1 when the window was there to move. */
+HB_FUNC( W32WINDOWMOVE )
+{
+   HWND h = BpFindOwnGtWindow();
+   if( h == NULL )
+      hb_retni( 0 );
+   else
+      hb_retni( SetWindowPos( h, NULL, hb_parni( 1 ), hb_parni( 2 ), 0, 0,
+                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE ) ? 1 : 0 );
+}
+
+/* S3 of odd/tasks/zoom-ctrl-plus-minus.md: the memory of the window - the cell of
+ * the resize and where it was - lives in the WINDOWS REGISTRY, under
+ * HKCU\Software\hwBro\Window, because it is a fact of THIS machine (this monitor,
+ * this desktop) and not of the data the program opens.
+ *
+ * Two scalar helpers, never arrays (AGENTS.md trap 34): W32REGGETN() answers the
+ * DWORD it finds and 0 when the key, the value or the permission is missing, and
+ * W32REGSETN() creates whatever is missing and answers 1 when it wrote. Nothing
+ * here is critical: a machine that refuses the write only means the next start
+ * comes up with the defaults, exactly as before this option existed. */
+HB_FUNC( W32REGGETN )
+{
+   HKEY  hKey = NULL;
+   DWORD dwVal = 0, dwType = 0, dwSize = sizeof( dwVal );
+
+   if( RegOpenKeyExA( HKEY_CURRENT_USER, hb_parc( 1 ), 0, KEY_READ, &hKey ) != ERROR_SUCCESS )
+   {
+      hb_retni( 0 );
+      return;
+   }
+   if( RegQueryValueExA( hKey, hb_parc( 2 ), NULL, &dwType, ( BYTE * ) &dwVal, &dwSize ) != ERROR_SUCCESS ||
+       dwType != REG_DWORD )
+      dwVal = 0;
+   RegCloseKey( hKey );
+   hb_retni( ( int ) dwVal );
+}
+
+HB_FUNC( W32REGSETN )
+{
+   HKEY  hKey = NULL;
+   DWORD dwVal = ( DWORD ) hb_parni( 3 );
+   LONG  lRes;
+
+   if( RegCreateKeyExA( HKEY_CURRENT_USER, hb_parc( 1 ), 0, NULL, 0, KEY_WRITE, NULL,
+                        &hKey, NULL ) != ERROR_SUCCESS )
+   {
+      hb_retni( 0 );
+      return;
+   }
+   lRes = RegSetValueExA( hKey, hb_parc( 2 ), 0, REG_DWORD, ( const BYTE * ) &dwVal,
+                          sizeof( dwVal ) );
+   RegCloseKey( hKey );
+   hb_retni( lRes == ERROR_SUCCESS ? 1 : 0 );
+}
+HB_FUNC( W32WINDOWW )
+{
+   RECT r;
+   HWND h = BpFindOwnGtWindow();
+   if( h == NULL || ! GetWindowRect( h, &r ) )
+      hb_retni( 0 );
+   else
+      hb_retni( ( int ) ( r.right - r.left ) );
+}
+
+HB_FUNC( W32WINDOWH )
+{
+   RECT r;
+   HWND h = BpFindOwnGtWindow();
+   if( h == NULL || ! GetWindowRect( h, &r ) )
+      hb_retni( 0 );
+   else
+      hb_retni( ( int ) ( r.bottom - r.top ) );
+}
+
 HB_FUNC( DOTMOUSECLICKROW )
 {
    int iRow = s_iClickR;
@@ -911,6 +1129,46 @@ HB_FUNC( W32CLICKCTRL )
 HB_FUNC( W32SHIFTDOWN )
 {
    hb_retl( ( GetAsyncKeyState( VK_SHIFT ) & 0x8000 ) != 0 );
+}
+
+/* S9 of odd/tasks/font-option.md: is a FONT FAMILY installed in this machine?
+ * Answers 1 when it is and 0 when it is not. It exists because the font items of
+ * the driver cannot be validated at all (measured: HB_GTI_FONTNAME answers back
+ * whatever name it was given, even one that does not exist, and the get of the
+ * size does not report the real cell), so the only dependable question is asked
+ * to Windows. The model of bp_ui.prg is a closed list of faces and the program
+ * starts on one of them, so a face that is not there has to fall back to the
+ * face of the driver instead of painting the screen with something else. */
+static int CALLBACK W32FontHereProc( const LOGFONTA * lpelfe, const TEXTMETRICA * lptm,
+                                     DWORD dwType, LPARAM lParam )
+{
+   ( void ) lptm;
+   ( void ) dwType;
+   if( lpelfe != NULL )
+      *( int * ) lParam = 1;
+   return 0;                        /* one match is enough: stop the walk */
+}
+
+HB_FUNC( W32FONTEXISTS )
+{
+   const char * szName = hb_parc( 1 );
+   HDC hdc;
+   LOGFONTA lf;
+   int iFound = 0;
+
+   if( szName == NULL )
+      hb_retni( 0 );
+   else if( ( hdc = GetDC( NULL ) ) != NULL )
+   {
+      memset( &lf, 0, sizeof( lf ) );
+      lf.lfCharSet = DEFAULT_CHARSET;
+      lstrcpynA( lf.lfFaceName, szName, LF_FACESIZE );
+      EnumFontFamiliesExA( hdc, &lf, ( FONTENUMPROCA ) W32FontHereProc, ( LPARAM ) &iFound, 0 );
+      ReleaseDC( NULL, hdc );
+      hb_retni( iFound );
+   }
+   else
+      hb_retni( 0 );
 }
 
 HB_FUNC( DOTMOUSECLICKCOL )
@@ -1303,6 +1561,23 @@ HB_FUNC( W32CLIPKEY )
    int n = s_nClipKey;
    s_nClipKey = 0;
    hb_retni( n );
+}
+
+/* S2 of odd/tasks/zoom-ctrl-plus-minus.md: the resize chord, +1 / -1 / 0. Read
+ * once and cleared (the same drain-on-read as the clipboard channel), so one
+ * keystroke is one resize. Scalars, never arrays (AGENTS.md trap 34). */
+HB_FUNC( W32ZOOMKEY )
+{
+   int n = s_nZoomKey;
+   s_nZoomKey = 0;
+   hb_retni( n );
+}
+
+/* throw the pending stroke away unread: the counterpart of W32HARDDELRESET() */
+HB_FUNC( W32ZOOMRESET )
+{
+   s_nZoomKey = 0;
+   hb_retni( 1 );
 }
 
 /* S2/S3 of recycle-bin-delete.md: the Shift+Del channel. The panel loop asks

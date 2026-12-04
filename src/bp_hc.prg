@@ -450,6 +450,20 @@ STATIC s_bHcCfgSave := NIL
  * by the headless bank, so hwbro.prg hands the block in here - the same bridge
  * as the Save configuration hook below. */
 STATIC s_bHcThemeColors := NIL
+/* `Commands > Font: <face>`: the pick lives in bp_cmds.prg (BpGlobFont()), which
+ * this module cannot call - the headless bank links bp_hc.prg alone -, so
+ * hwbro.prg hands the block in here, the same bridge as the two hooks above. */
+STATIC s_bHcFont := NIL
+/* `Commands > Maximized: ON|OFF` (S3 of odd/tasks/font-chain-maximize.md): the
+ * switch itself lives in hwbro.prg / bp_ui.prg, which the headless bank does not
+ * link with this module, so hwbro.prg hands the block in here - the same bridge
+ * as the face and the colour exceptions. */
+STATIC s_bHcMax := NIL
+/* `Ctrl+'+'` / `Ctrl+'-'` (S2 of odd/tasks/zoom-ctrl-plus-minus.md): the resize
+ * lives in hwbro.prg (it needs `hb_gtInfo()` and the cell arithmetic), which this
+ * module cannot call - the headless bank links bp_hc.prg alone -, so hwbro.prg
+ * hands the block in here, like the face and the two colour rows. */
+STATIC s_bHcZoom := NIL
 /* progress of the file operations: bytes done / total and the <Esc> flag */
 STATIC s_nHcProgDone := 0
 /* what the counter of the progress box counts: "bytes" for a copy / move / paste
@@ -927,7 +941,7 @@ FUNCTION BpHcScreen()
    /* S2 of recycle-bin-delete.md: lHard is the Shift+Del step of THIS pass (the
     * window hook records it) and lDelLine says a previous pass sent its Del to
     * the command line, so a late copy of that same stroke can never delete */
-   LOCAL lHard := .F., lDelLine := .F.
+   LOCAL lHard := .F., lDelLine := .F., lZoom := .F.
    LOCAL nKey, nOldActive, nOldSel, nOldTop, aP, aOld, aNew, nShift
    LOCAL nTreeAct := 0
    LOCAL lFind, cFind, nAnchor, cAlt, cHook, cHookGot
@@ -1021,6 +1035,13 @@ FUNCTION BpHcScreen()
        * same code as a real key press. Without a GTWVG window (headless bank)
        * the polling returns 0 and the loop keeps working. */
       nKey := Inkey( 0.05 )
+      /* S2 of odd/tasks/zoom-ctrl-plus-minus.md: the resize latch is drained EVERY
+       * pass, with a key or without one. If it were read only inside the `nKey !=
+       * 0` branch, a chord typed inside a menu or a modal of this screen would
+       * stay latched and the NEXT keystroke would resize and be swallowed (the
+       * independent verification of this change caught it) - the same family as the
+       * Shift+Del latch of S6 of recycle-bin-delete.md. */
+      lZoom := HcZoomStep()
       IF nKey != 0
          /* The ALT state of the key just read, BEFORE anything else touches
           * the driver: this GTWVG delivers Alt+<letter> as the PLAIN letter in
@@ -1033,6 +1054,12 @@ FUNCTION BpHcScreen()
          /* S7 of hc-clipboard-files.md: the CTRL bit separates Ctrl+C/V from
           * PgDn/Ins, whose key codes are the same ones */
          lCtrl := HcKeyCtrl( nShift )
+         /* S2 of odd/tasks/zoom-ctrl-plus-minus.md: when the chord acted, the
+          * Inkey() copy of the SAME stroke is dropped - its code is 31, the one of
+          * Ctrl+PgUp, so without this a resize would also move ten rows. */
+         IF lZoom
+            nKey := 0
+         ENDIF
 #ifndef BP_HC_STANDALONE
          BpLog( "HC key=" + LTrim( Str( nKey ) ) + " kbdshifts=" + LTrim( Str( nShift ) ) + ;
                  " asyncshift=" + iif( W32ShiftDown(), "1", "0" ) + ;
@@ -10080,7 +10107,7 @@ RETURN { ;
  * from the action would be undone by the restore - the key loop does the one
  * full repaint afterwards. */
 STATIC FUNCTION HcMenuCmds()
-   LOCAL aItems, aName, aHot, aSub, i
+   LOCAL aItems, aName, aHot, aSub, i, cFont
 
    aItems := {}
 
@@ -10103,7 +10130,19 @@ STATIC FUNCTION HcMenuCmds()
     * cancelled) has to be seen in the panels when the box closes. The letter is
     * `O` because `T` is `Themes`, `C` is `Save configuration` and `Q` is `Quit`. */
    AAdd( aItems, { "Theme C~o~lors...", "", {|| HcThemeColors() }, "" } )
+   /* font-option.md S7: the FACE of the driver, the same select the F6 GlobalSet
+    * opens. The label carries the face in force, so the menu says what is
+    * chosen without opening anything. The letter is `F` (free: `T` Themes, `O`
+    * Theme Colors, `C` Save configuration, `Q` Quit). */
+   cFont := iif( Empty( UiFontName() ), UiFontDefLabel(), UiFontName() )
+   AAdd( aItems, { "~F~ont: " + cFont, "", {|| HcFontPick() }, "" } )
    AAdd( aItems, { "Save ~C~onfiguration", "", {|| HcCfgSave() }, "" } )
+   /* S3 of font-chain-maximize.md: the same switch the F6 GlobalSet has, with the
+    * SAME label (UiMaxLabel()), so the two menus cannot say different things. The
+    * letter is `X`, free here and there. It goes AFTER `Save configuration` on
+    * purpose: the rows the windowed probes count keystrokes to are the ones above
+    * it (the same reason the `Font` row is where it is). */
+   AAdd( aItems, { UiMaxLabel(), "", {|| HcMaxToggle() }, "" } )
    AAdd( aItems, { "~Q~uit", "F10", {|| HcQuit() }, "" } )
 
 RETURN aItems
@@ -16622,6 +16661,11 @@ FUNCTION HcFindDlg( aSt, bPaint, bRun )
     * Len( NIL ) threw an Argument error on the FIRST key - any key - and
     * BpFatal() took the whole program down (trap 77). */
    LOCAL cAltCh, cChord := ""
+   /* S20/find: nExit is what the field editor of bp_ui.prg answers with (K_ENTER,
+    * K_TAB, ...) and lSendEnter says that Enter CLOSED that editor, so this
+    * box still has to run the action of the field (see the block after the
+    * DO CASE) */
+   LOCAL nExit := 0, lSendEnter := .F.
    LOCAL xDummy, cOldCur, cSave, cAct, cMsg, i, nStop
    IF ! HB_ISARRAY( aSt )
       aSt := HcFindState( .F. )
@@ -16757,8 +16801,12 @@ FUNCTION HcFindDlg( aSt, bPaint, bRun )
           * inside the field is not a quick key of the box afterwards */
          cChord := UiAltChord()
          HcAltHookFlush()
-         /* S15: Tab / Shift+Tab inside the field CONFIRM it and walk the form */
-         nFoc := HcFindEditExit( nFoc, UiEditExit(), aSt )
+         /* S15: Tab / Shift+Tab inside the field CONFIRM it and walk the form.
+          * S20/find: Enter closed the editor and it is the ACTION of the field, not
+          * a confirmation (see the block after the DO CASE) */
+         nExit := UiEditExit()
+         lSendEnter := ( nExit == K_ENTER .AND. Len( cChord ) == 0 )
+         nFoc := HcFindEditExit( nFoc, nExit, aSt )
          lPaint := .T.
       CASE ( nFoc == FD_STOP_FIND .OR. nFoc == FD_STOP_REPL ) .AND. ;
            nKey >= 32 .AND. nKey <= 255
@@ -16768,7 +16816,9 @@ FUNCTION HcFindDlg( aSt, bPaint, bRun )
                         Chr( nKey ) )
          cChord := UiAltChord()
          HcAltHookFlush()
-         nFoc := HcFindEditExit( nFoc, UiEditExit(), aSt )
+         nExit := UiEditExit()
+         lSendEnter := ( nExit == K_ENTER .AND. Len( cChord ) == 0 )
+         nFoc := HcFindEditExit( nFoc, nExit, aSt )
          lPaint := .T.
       CASE nKey == K_ENTER
          cAct := HcFindEnter( aSt, nFoc )
@@ -16783,6 +16833,33 @@ FUNCTION HcFindDlg( aSt, bPaint, bRun )
             ENDIF
          ENDIF
       ENDCASE
+      /* S20/find (reported): the Enter that closes the inline editor of a field
+       * used to be SWALLOWED by the editor -the box never saw it-, so the user
+       * had to press Enter twice: the first one only confirmed the field and
+       * the second one searched. Now that Enter runs the action of the field,
+       * as the hint row and HcFindEnter() always said: one Enter = one Find
+       * Next from `Find what:` and one Replace from `Replace with:`. A chord
+       * closed the field with the same K_ENTER (bp_ui.prg), which is why the
+       * flag also asks for no chord: that Enter is not the user's. */
+      IF lSendEnter
+         lSendEnter := .F.
+         cAct := HcFindEnter( aSt, nFoc )
+#ifndef BP_HC_STANDALONE
+         /* BP_DEBUG=1: the Enter that CLOSED the field editor reached the box
+          * and ran here (S20/find), so a report shows whether the keystroke acted */
+         BpLog( "HcFind enter=field foc=" + LTrim( Str( nFoc ) ) + " act=" + cAct )
+#endif
+         IF Len( cAct ) > 0
+            IF HB_ISBLOCK( bRun )
+               cMsg := Eval( bRun, cAct, aSt )
+               aSt[ FS_MSG ] := iif( ValType( cMsg ) == "C", cMsg, "" )
+            ENDIF
+            lPaint := .T.
+            IF cAct == "close"
+               lDone := .T.
+            ENDIF
+         ENDIF
+      ENDIF
       /* S14: an Alt chord typed INSIDE a text field of the box lands here. The
        * field editor of bp_ui.prg closes on the chord and hands it over
        * (UiAltChord()), and this box runs the button it names - the letter is
@@ -19944,6 +20021,68 @@ FUNCTION HcSetCfgHook( bBlock )
    s_bHcCfgSave := bBlock
 RETURN NIL
 
+/* `Commands > Font: <face>`: the select and its effect live in bp_cmds.prg /
+ * hwbro.prg, which this module cannot call - the headless bank links bp_hc.prg
+ * without them -, so hwbro.prg hands the block in here. */
+FUNCTION HcSetFontHook( bBlock )
+   s_bHcFont := bBlock
+RETURN NIL
+
+STATIC FUNCTION HcFontPick()
+   IF hb_IsNIL( s_bHcFont )
+      UiErr( "Font is not available in this screen.", "hwBro" )
+      RETURN NIL
+   ENDIF
+   Eval( s_bHcFont )
+   /* The driver rebuilds its font (and with it the cells and the palette of the
+    * session), so what is behind the dropdown has to be painted again: the same
+    * flag a theme switch raises. */
+   s_lHcThemePicked := .T.
+RETURN NIL
+
+/* `Commands > Maximized: ON|OFF` (S3 of font-chain-maximize.md): runs the block
+ * hwbro.prg installs, which flips the state and applies it to the driver. The
+ * cell changes, so the screen behind the menu is painted again from the top -the
+ * same flag the face and the themes raise. */
+FUNCTION HcSetMaxHook( bBlock )
+   s_bHcMax := bBlock
+RETURN NIL
+
+/* S2 of odd/tasks/zoom-ctrl-plus-minus.md: the resize chord of the panels. The
+ * hook records it (Ctrl+'+' and Ctrl+'-' share the Inkey() code 31 with
+ * Ctrl+PgUp, which the panel uses for ten entries), so the answer decides whether
+ * the Inkey() copy of the same stroke is dropped. */
+FUNCTION HcSetZoomHook( bBlock )
+   s_bHcZoom := bBlock
+RETURN NIL
+
+STATIC FUNCTION HcZoomStep()
+   LOCAL lRes
+   IF hb_IsNIL( s_bHcZoom )
+      RETURN .F.
+   ENDIF
+   lRes := Eval( s_bHcZoom )
+   IF ValType( lRes ) == "L" .AND. lRes
+      /* The driver rebuilds its font and refreshes its buffer, but the cells on
+       * that buffer were painted with the PREVIOUS cell size: without a full
+       * redraw the panels come back cut at the old edge with a black strip at the
+       * bottom (reported with a capture). s_lHcThemePicked is the flag that makes
+       * the key loop paint the whole screen once, the same one a theme switch
+       * raises. */
+      s_lHcThemePicked := .T.
+      RETURN .T.
+   ENDIF
+RETURN .F.
+
+STATIC FUNCTION HcMaxToggle()
+   IF hb_IsNIL( s_bHcMax )
+      UiErr( "Maximized is not available in this screen.", "hwBro" )
+      RETURN NIL
+   ENDIF
+   Eval( s_bHcMax )
+   s_lHcThemePicked := .T.
+RETURN NIL
+
 STATIC FUNCTION HcCfgSave()
    IF hb_IsNIL( s_bHcCfgSave )
       UiErr( "Save configuration is not available in this screen.", "hwBro" )
@@ -20331,6 +20470,22 @@ FUNCTION HcMoveHc( cSrc, cDst )
       RETURN { .F., "Cannot move a directory into itself or into one of its descendants: " + cDst, .F. }
    ENDIF
    lDir := hb_DirExists( cSrc )
+   /* A MOVE IS A RENAME **FIRST** (S1 of odd/tasks/hc-move-rename.md): Windows
+    * relinks the directory entry, which is both faster and the ONLY thing a
+    * file manager should do here. The copy+erase path below is NOT equivalent:
+    * it has to DELETE the source, and DeleteFile() over a file another program
+    * has open (one that allows sharing) leaves it DELETE-PENDING until that
+    * handle closes, so the OLD NAME cannot be created again in the meantime -
+    * renaming a file in use and then copying a new file with the original name
+    * failed with "Cannot create ..." until the other program closed it, while
+    * Total Commander, which renames, had no such problem (measured by the
+    * user). The copy also stamps the destination with FCreate(), so the file
+    * lost its own date and time. hb_vfRename() answers 0 when it worked. The
+    * fallback stays for what a rename cannot do: another volume, or a
+    * destination the rename refuses. */
+   IF hb_vfRename( cSrc, cDst ) == 0
+      RETURN { .T., "", .F. }
+   ENDIF
    aRes := HcCopyAnyHc( cSrc, cDst )
    IF ! aRes[ 1 ]
       RETURN { .F., aRes[ 2 ], aRes[ 5 ] }

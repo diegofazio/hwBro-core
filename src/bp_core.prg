@@ -678,6 +678,13 @@ FUNCTION CoreBrowse()
          CoreMouseHook( .T. )
          lHook := CoreMouseHookOn()
       ENDIF
+      /* S5 of odd/tasks/zoom-ctrl-plus-minus.md: the place the registry remembered
+       * is applied once, with the window already painted. It is drained HERE as
+       * well because this is the screen a database DRAGGED onto the executable
+       * opens in, and that path never goes through the main loop's first passes
+       * (A6 of f2-dbmanager.md): the window would stay where the driver put it.
+       * No-op when there is nothing pending. */
+      BpWinPlace()
       IF ! Used()
          /* A2 of f2-dbmanager.md: the base was closed from a MENU of this screen
           * (`F2 > cLose Database` is an "R" row, so the menu stays open and the
@@ -777,6 +784,21 @@ FUNCTION CoreBrowse()
        * never arrives through Inkey()). An idle click paints NOTHING: the paint
        * block below only runs when a flag is set. */
       nKey := Inkey( 0.05 )
+      /* S2 of odd/tasks/zoom-ctrl-plus-minus.md: `Ctrl+'+'` / `Ctrl+'-'` resize the
+       * whole screen here too (the DB manager). The stroke comes from the window
+       * hook because both chords share the Inkey() code 31 with Ctrl+PgUp; when it
+       * acted, the Inkey() copy of the same stroke is dropped AND the whole screen
+       * is painted again: the driver rebuilds the font and refreshes its buffer,
+       * but the cells on it were drawn with the PREVIOUS cell size, so what the
+       * user sees is text cut at the old edge and a black strip at the bottom
+       * (reported with a capture). lFrame is the full redraw of this screen. */
+      IF BpZoomStep()
+         IF nKey != 0
+            nKey := 0
+         ENDIF
+         lFrame := .T.
+         LOOP
+      ENDIF
       IF nKey == 0
          /* S1: the WHEEL of the record browser. One notch is one record, a
           * positive notch (the wheel turning away from the user) is the

@@ -1172,7 +1172,16 @@ FUNCTION BpDbCreateModify()
       CASE nKey == K_UP
          nSel := Max( 1, nSel - 1 )
       CASE nKey == K_DOWN
-         nSel := Min( Max( 1, Len( aSt ) ), nSel + 1 )
+         IF nSel < Len( aSt )
+            nSel++
+         ELSEIF StructAppendRow( aSt )
+            /* <Down> on the LAST field APPENDS a blank field, the other way to
+             * add one next to <Ins> (odd/tasks/struct-append-field.md): the
+             * cursor lands on the new row's Name column, ready to be typed. */
+            nSel := Len( aSt )
+            nCol := ST_C_NAME
+            lEdited := .T. ; lAll := .T.
+         ENDIF
       CASE nKey == K_LEFT          /* columns: Name <-> Type <-> Len <-> Dec. */
          nCol := Max( ST_C_NAME, nCol - 1 )
       CASE nKey == K_RIGHT .OR. nKey == K_TAB
@@ -4964,6 +4973,50 @@ FUNCTION BpGlobEpoch()
       RETURN NIL
    ENDIF
    UiDateEpochSet( n )
+RETURN NIL
+
+/* odd/tasks/font-option.md: the `Font` row of the F6 GlobalSet, the face the
+ * driver draws with. Same shape as the two rows around it: a select with the row
+ * IN FORCE highlighted, Enter applies and Esc leaves everything as it was.
+ *
+ * The list it opens is UiFontDefLabel() - the default of the driver, which is
+ * what the program used before this option existed - plus UiFontList(), the
+ * CURATED list of bp_ui.prg: a raster face cannot be chosen here and cannot be
+ * smuggled in through hwbro.ini either, because UiFontSet() refuses anything
+ * that is not in that list (measured: `Terminal` breaks the box characters).
+ *
+ * Choosing a face applies it to the driver AT ONCE through BpApplyFont(), so the
+ * screen behind the menu is already drawn with it when the menu closes - the
+ * exit pass of F6 (lFrame := .T. in CoreBrowse) repaints the whole browser. The
+ * persistence is a separate step on purpose: `Save Configuration` is what writes
+ * `font=` into hwbro.ini. */
+FUNCTION BpGlobFont()
+   LOCAL aList := UiFontList()
+   LOCAL aAll := { UiFontDefLabel() }
+   LOCAL i, n
+   FOR i := 1 TO Len( aList )
+      AAdd( aAll, aList[ i ] )
+   NEXT
+   /* UiFontIdx() answers 0 for the default of the driver, and the first row of
+    * the select is that default, so the offset is + 1 */
+   n := UiPick( aAll, "Font", UiFontIdx( UiFontName() ) + 1 )
+   IF n == 1
+      UiFontSet( "" )
+   ELSEIF n > 1
+      /* S9 of font-option.md: a face of the list that this machine does not have
+       * is not applied and not remembered - the driver would accept the name in
+       * silence and keep drawing the previous one, so the row of the F6 would
+       * say a face that is not on screen. */
+      IF ! BpFontHere( aAll[ n ] )
+         UiErr( "That font is not installed in this machine:" + hb_eol() + aAll[ n ], "Font" )
+         RETURN NIL
+      ENDIF
+      UiFontSet( aAll[ n ] )
+   ELSE
+      /* Esc: the face in force does not change */
+      RETURN NIL
+   ENDIF
+   BpApplyFont()
 RETURN NIL
 
 /* =====================================================================

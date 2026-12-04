@@ -301,6 +301,26 @@
 #define BP_SCR_ROWS     44
 #define BP_SCR_COLS     120
 
+/* T2 (S2 of odd/tasks/font-chain-maximize.md): the limits of the CELL that
+ * UiCellFit() derives from the working area of the desktop, in pixels. They are a
+ * STOP for nonsense, never a proportion: the working area is what really bounds
+ * the cell (cell <= area / grid), so these figures have to be big enough for any
+ * real screen - a 5120 px wide ultrawide asks for 42 px of cell width and a 4K one
+ * for 32 -, or they would cap ONE axis and break the shape of the screen they were
+ * supposed to protect (5:4, 16:9, 21:9... all of them are just "area / 120 x 44"). */
+#define BP_CELL_MIN_W    6
+#define BP_CELL_MIN_H    8
+#define BP_CELL_MAX_W   96
+#define BP_CELL_MAX_H  200
+
+/* T2 (S2 of odd/tasks/font-chain-maximize.md): what the window adds AROUND the
+ * grid - borders, caption and the scroll bars of the driver - in pixels. It is
+ * only the first guess: as soon as the window exists the real frame is measured
+ * (W32WINDOWW() - W32CLIENTW()) and used instead, because the cells must fit in
+ * the desktop ALONG WITH the frame. Measured on this machine: 16x39. */
+#define BP_WIN_FRAME_W  16
+#define BP_WIN_FRAME_H  40
+
 /* Browser layout. The rows keep the structure of the original (they are the
  * same chrome: two menu rows, the bar strip, the title, the rules and the
  * headers) but they are anchored to the canvas instead of to the old 80x25
@@ -323,7 +343,7 @@
 #define BP_LINE_SINGLE  Chr( 196 )   /* ─ */
 #define BP_LINE_DOUBLE  Chr( 205 )   /* ═ */
 
-#define BP_VERSION      "3.23"
+#define BP_VERSION      "3.24"
 #define BP_APPNAME      "hwBro"
 
 /* ---- code files of the Harbour Commander viewer/editor (S78..S80) ---------

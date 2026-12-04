@@ -11,7 +11,8 @@
  * Harbour Commander). At startup BpCfgLoad() applies what the file says; with no
  * file - or with a value it does not understand - the program keeps the defaults
  * it already installed (driver DBFCDX, EXCLUSIVE, dd/mm/yyyy, epoch 1950, Cell
- * Edit ON, Hide Deleted OFF, Softseek OFF, theme Dark).
+ * Edit ON, Hide Deleted OFF, Softseek OFF, theme Dark and NO font face, which is
+ * the one the driver picks).
  *
  * BRO.INI is the configuration of the ORIGINAL and is never read or written here
  * (see AGENTS.md section 1).
@@ -136,6 +137,8 @@ FUNCTION BpCfgSave( lQuiet )
       "" + hb_eol() + ;
       "[appearance]" + hb_eol() + ;
       "theme=" + UiThemeName() + hb_eol() + ;
+      "font=" + UiFontName() + hb_eol() + ;
+      "maximized=" + iif( UiMaxOn(), "ON", "OFF" ) + hb_eol() + ;
       "" + hb_eol() + ;
       "; colour exceptions (F6 > Theme Colors): they win over the theme above," + hb_eol() + ;
       "; one line per element and ONLY the elements that were overridden." + hb_eol() + ;
@@ -169,6 +172,13 @@ RETURN lOk
  * an unknown driver, open mode or date picture is IGNORED and the default stays. */
 FUNCTION BpCfgLoad()
    LOCAL cPath := BpCfgPath(), cText, cVal, nYear
+   /* S9 of font-option.md: the ABSENCE of the key and a key with an empty value
+    * are two different things. Absent (a file written before this option, or a
+    * hand-edited one) leaves the program default that UiFontInit() installed;
+    * `font=` empty is the user having chosen "(driver default)", which is what
+    * Save Configuration writes in that case. A character that cannot appear in
+    * the file tells the two apart. */
+   LOCAL cNoKey := Chr( 1 )
    cText := BpCfgReadFile( cPath )
    IF Empty( cText )
       RETURN .F.
@@ -203,6 +213,25 @@ FUNCTION BpCfgLoad()
    cVal := AllTrim( BpCfgGet( cText, CFG_SEC_LOOK, "theme", "" ) )
    IF ! Empty( cVal )
       UiThemeSet( cVal )
+   ENDIF
+   /* the FACE of the driver, with the same rule: UiFontSet() answers .F. for a
+    * name that is not in its curation list and changes NOTHING, so a hand-edited
+    * `font=Terminal` (a raster face, which breaks the frame of every screen) or
+    * a typo falls back to the default of the program instead of reaching the
+    * driver. Unlike the theme, an EMPTY value is meaningful here (the driver's
+    * own face), so the test is the presence of the key, not its content. */
+   cVal := BpCfgGet( cText, CFG_SEC_LOOK, "font", cNoKey )
+   IF ! ( cVal == cNoKey )
+      UiFontSet( cVal )
+   ENDIF
+   /* S3 of odd/tasks/font-chain-maximize.md: the maximized window. An ABSENT key
+    * leaves the default of the program (ON, installed by UiMaxInit()) and the
+    * value is read with BpCfgBool(), the same helper as the other switches, so
+    * `ON`/`YES`/`1`/`TRUE` are on and anything else is off - a typo can only ever
+    * ask for the natural window, never for a state no screen can produce. */
+   cVal := BpCfgGet( cText, CFG_SEC_LOOK, "maximized", "" )
+   IF ! Empty( cVal )
+      UiMaxSet( BpCfgBool( cVal ) )
    ENDIF
    /* the colour exceptions, AFTER the theme: they win over whichever theme ends
     * up active, and UiOvLoad() drops the lines it cannot paint instead of

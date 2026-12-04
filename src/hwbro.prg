@@ -18,6 +18,27 @@ STATIC s_lExit := .F.
 /* S4 (menu-accelerators.md): the GLOBAL accelerator map of the DB manager,
  * built once from the shortcut texts of BpMenus() by BpAccelMap(). */
 STATIC s_aBpAccel := {}
+/* S3 of font-option.md: the face the DRIVER had before this session asked for
+ * one - read back from HB_GTI_FONTNAME, which answers the name even though the
+ * driver documents the item as set-only - and whether we already asked. They
+ * exist so that going back to "(driver default)" in F6 > Font returns the face
+ * IN THE SESSION, and so that a startup with nothing saved stays a perfect
+ * no-op: with s_lBpFontSet == .F. the driver is never touched, which is what
+ * the control of _reversing/verifica-font-option.ps1 pins. */
+STATIC s_cBpFontDrv := ""
+STATIC s_lBpFontSet := .F.
+/* S3 of odd/tasks/font-chain-maximize.md: the CELL the driver had before this
+ * session grew it (the natural one), so switching `Maximized` OFF in the middle
+ * of a session can give it back instead of leaving a window the user cannot
+ * shrink. s_lBpCellSet says whether this session changed it at all. */
+STATIC s_nBpCellNatH := 0
+STATIC s_lBpCellSet := .F.
+/* S3 of odd/tasks/zoom-ctrl-plus-minus.md: the window place the registry remembered
+ * and that is still waiting for a window to move (GTWVG creates it with the first
+ * paint). s_lBpWinPos says one is pending; the main loop calls BpWinPlace(). */
+STATIC s_nBpWinX := 0
+STATIC s_nBpWinY := 0
+STATIC s_lBpWinPos := .F.
 
 FUNCTION BpExiting()
 RETURN s_lExit
@@ -69,7 +90,7 @@ RETURN NIL
  * --------------------------------------------------------------- */
 
 PROCEDURE Main( xArg )
-   LOCAL cPick := "", nArea := 0, lFwRule := .F., cStart := ""
+   LOCAL cPick := "", nArea := 0, lFwRule := .F., cStart := "", cFont := ""
    ErrorBlock( {| o | BpFatal( o ) } )
    /* S75/S5: the elevated instance. It is hwBro ITSELF -a GUI program, so no
     * console window appears- and it does its work -add or remove the two
@@ -142,6 +163,17 @@ PROCEDURE Main( xArg )
     * by bp_hc.prg, which cannot call bp_cfg.prg (the headless bank links it
     * alone), so the work is handed in as a block. */
    HcSetCfgHook( {|| BpCfgSave() } )
+   /* `Commands > Font: <face>` (font-option.md S7): the same select the F6
+    * GlobalSet opens, and the same bridge rule - the pick lives in bp_cmds.prg,
+    * which the headless bank does not link. */
+   HcSetFontHook( {|| BpGlobFont() } )
+   /* `Ctrl+'+'` / `Ctrl+'-'` in the Commander (S2 of zoom-ctrl-plus-minus.md):
+    * the resize is hwbro.prg's business, so it travels as a block like the ones
+    * above. */
+   HcSetZoomHook( {|| BpZoomStep() } )
+   /* `Commands > Maximized: ON|OFF` (S3 of font-chain-maximize.md): the same
+    * switch the F6 GlobalSet has, and the same bridge rule. */
+   HcSetMaxHook( {|| BpGlobToggleMax() } )
    /* `Commands > Theme Colors...` (S137 of theme-color-overrides.md): the screen
     * is BpThemeColors() of bp_cmds.prg and bp_hc.prg cannot call it (the headless
     * bank links bp_hc.prg alone), so it travels as a block, like the one above. */
@@ -174,7 +206,44 @@ PROCEDURE Main( xArg )
     * could not produce - the defaults stay exactly as they were. The theme is
     * switched here too, and the palette hook installed above retunes the RGB of
     * the driver in the act, before the splash is painted. */
+   /* S9 of font-option.md: the program starts on ITS OWN face (UiFontDefault(),
+    * `Liberation Mono`), not on whatever face the driver picked. hwbro.ini has
+    * the last word below: a saved `font=` wins, and an empty one means
+    * "(driver default)" because that is what Save Configuration writes when the
+    * user chooses it. Before this option existed there was no such default and
+    * this call did not exist either. */
+   UiFontInit()
+   /* S3 of odd/tasks/font-chain-maximize.md: `Maximized` starts ON and the ini
+    * has the last word below, exactly like the face and the theme. */
+   UiMaxInit()
    BpCfgLoad()
+   /* S9: a face that this machine does NOT have cannot be drawn -the driver
+    * would accept the name in silence and keep whatever it had-, so the session
+    * walks the CHAIN of UiFontFallback() and only then goes back to the face of
+    * the driver (S1 of font-chain-maximize.md: `Liberation Mono`, then
+    * `Consolas`, then the driver), and every screen tells the same story (the
+    * F6 row would otherwise show a face that is not on screen). */
+   IF ! Empty( UiFontName() ) .AND. ! BpFontHere( UiFontName() )
+      cFont := UiFontFallback( UiFontName(), {| c | BpFontHere( c ) } )
+      BpLog( "font: not installed in this machine: " + UiFontName() + " -> " + ;
+             iif( Empty( cFont ), "(driver default)", cFont ) )
+      UiFontSet( cFont )
+   ENDIF
+   /* S3 of odd/tasks/font-option.md: the face of hwbro.ini reaches the driver
+    * HERE, before anything is painted - the splash included -, because
+    * BpCfgLoad() only decided WHICH face (the state lives in bp_ui.prg); the
+    * hb_gtInfo() call is this module's business. With no face saved it touches
+    * nothing and the driver keeps its own, which is today's behaviour. */
+   BpApplyFont()
+   /* S2/S3 of odd/tasks/font-chain-maximize.md: the program ALWAYS opens filling
+    * the working area of the desktop, unless `Maximized` was switched off. It
+    * goes AFTER BpApplyFont() because that one decides the FACE and rebuilds the
+    * font with the height it found, so the desktop-sized cell is the last word. */
+   BpMaxApply()
+   /* S3 of odd/tasks/zoom-ctrl-plus-minus.md: what the LAST run left in the
+    * registry - the cell of the resize and the place of the window on screen -
+    * wins over the default cell, and is clamped to what THIS desktop can hold. */
+   BpWinRestore()
    /* A6 of odd/tasks/f2-dbmanager.md: A DATABASE DROPPED ON THE EXECUTABLE.
     * Windows runs `hwbro.exe "C:\...\CLIENTES.DBF"` and what the user asked for
     * is that database in the DB manager and NOTHING else: no splash - it waits
@@ -194,6 +263,10 @@ PROCEDURE Main( xArg )
     * <Enter>, or "" once it is finished (a confirmed `Exit hwBro?` sets the
     * exit flag, so the loop ends there). */
    DO WHILE ! BpExiting()
+      /* S3 of zoom-ctrl-plus-minus.md: the place the registry remembered is applied
+       * as soon as the window exists (it does not at the start: GTWVG creates it
+       * with the first paint). One comparison per pass until it happens. */
+      BpWinPlace()
       IF ! Empty( cStart )
          IF CoreOpen( cStart )
             CoreOrdList()
@@ -239,6 +312,14 @@ PROCEDURE Main( xArg )
        * until the user leaves it. */
       BpDbManagerSession()
    ENDDO
+   /* S3 of odd/tasks/zoom-ctrl-plus-minus.md: LEAVING the program is when the
+    * window remembers itself - the cell of the resize and where it was on the
+    * screen -, and it goes to the Windows registry, not to hwbro.ini: it is a
+    * fact of THIS machine (this monitor, this desktop), not of the data. Every
+    * exit shape reaches it, because it sits on the ONE way out of Main().
+    * BpWinSave() never fails loudly: a key it cannot open just means the next
+    * start uses the defaults, which is the behaviour of before this option. */
+   BpWinSave()
    /* S52: the archives that were being browsed are closed and their working
     * trees deleted (the Commander keeps them alive only while the program runs) */
    HcZipCleanupAll()
@@ -344,6 +425,464 @@ FUNCTION BpSetFontAttrs()
       /* driver without support: continue with the normal font */
    END SEQUENCE
 RETURN NIL
+
+/* S9 of font-option.md: does this machine HAVE the face? The program cannot ask
+ * the driver (its name item answers back whatever it was given, even a name that
+ * does not exist), so it asks Windows through W32FONTEXISTS() of bp_win32.c.
+ * An empty name is the face of the driver and always counts as available. This
+ * is public because BpGlobFont() (bp_cmds.prg) uses it before applying a face
+ * picked from the list: both modules are part of the application and the three
+ * headless banks link neither of them. */
+FUNCTION BpFontHere( cName )
+   IF ValType( cName ) != "C" .OR. Empty( cName )
+      RETURN .T.
+   ENDIF
+RETURN W32FONTEXISTS( cName ) != 0
+
+/* S3 of odd/tasks/font-option.md: the FACE the driver draws with. It is applied
+ * from the session (UiFontName() of bp_ui.prg, chosen in F6 > Font and saved as
+ * `font=` by bp_cfg.prg) and it is called RIGHT AFTER BpCfgLoad() in Main(), so
+ * the splash and every screen already come up with it.
+ *
+ * Only the NAME is chosen, never the size: HB_GTI_FONTSIZE/HB_GTI_FONTWIDTH are
+ * honoured only when the whole window fits in the working area of the desktop
+ * and the request is dropped in silence when it does not (measured, 31
+ * assertions of _reversing/font-probe), so a saved size would be a setting that
+ * silently does nothing. The SIZE item IS written below, but always with the
+ * height the driver already has: it is the lever that rebuilds the font, not a
+ * size of our own.
+ *
+ * With no face chosen (UiFontName() == "") it does NOT touch the driver at all,
+ * so the default path is byte for byte the one the program had before this
+ * option existed - which is what keeps the control capture of the probe valid.
+ *
+ * WHY TWO ITEMS AND A PALETTE, all of it measured on this build with a
+ * throwaway MSVC probe - a 120x44 GTWVG window, SetMode + the attributes in the
+ * same order Main() uses, the driver read back after every write:
+ *  - HB_GTI_FONTNAME only COPIES the name into the driver (gtwvgd.c); the font
+ *    itself is built by hb_gt_wvt_ResetWindowSize(), which the SIZE item runs.
+ *    Before the first paint nothing has been built yet, so the name alone is
+ *    enough at startup - that is why the splash of a saved `font=` comes up with
+ *    the new face.
+ *  - On a LIVE window the name alone changes NOTHING: the F6 > Font row applied
+ *    the face, hwbro.ini got `font=Consolas` and the screen stayed on Courier
+ *    until the next start (measured). Rewriting the SAME height rebuilds the
+ *    font with the new face and leaves the size where it was, which is the whole
+ *    point - only the face is configurable, never the size.
+ *  - That rebuild RESETS the RGB palette of the driver: the amber of the record
+ *    band came back as the default cyan until BpSetVgaPalette() ran again. So
+ *    the palette is re-installed in the same breath, before anything is painted.
+ *  - The CELL of a live rebuild keeps the width the driver already had (the one
+ *    of the previous face): the driver only picks the natural width of the face
+ *    when it creates the window. It is a driver quirk, not a setting: after the
+ *    next start the same face comes up with its own cell (Courier New 7x15 ->
+ *    Consolas 8x15 on this desktop). HB_GTI_FONTWIDTH is deliberately NOT
+ *    written - "auto" would be touching the size.
+ *
+ * The writes are inside BEGIN SEQUENCE ... RECOVER because a driver without the
+ * item cannot be allowed to take the startup down (it answers .F. and the normal
+ * font stays), and the answer says whether the driver was asked. */
+FUNCTION BpApplyFont()
+   LOCAL cName := UiFontName()
+   LOCAL cWant, cOld, nH, lOk := .F.
+   IF ! Empty( cName ) .AND. ! BpFontHere( cName )
+      /* a face that is not installed is NOT written to the driver: it would
+       * answer ok and keep the previous one, which is a screen that lies */
+      RETURN .F.
+   ENDIF
+   IF Empty( cName )
+      /* Back to the face of the driver: only if THIS session moved it away.
+       * At startup, with nothing saved, s_lBpFontSet is still .F. and the
+       * driver is not touched at all - the default path is byte for byte the
+       * one the program had before this option existed. */
+      IF ! s_lBpFontSet .OR. Empty( s_cBpFontDrv )
+         RETURN .F.
+      ENDIF
+      cWant := s_cBpFontDrv
+   ELSE
+      cWant := cName
+      IF ! s_lBpFontSet
+         /* first time we ask: remember what the driver was drawing with, so
+          * "(driver default)" has somewhere to go back to */
+         BEGIN SEQUENCE WITH {| e | Break( e ) }
+            cOld := hb_gtInfo( HB_GTI_FONTNAME )
+            IF ValType( cOld ) == "C"
+               s_cBpFontDrv := AllTrim( cOld )
+            ENDIF
+         RECOVER
+            s_cBpFontDrv := ""
+         END SEQUENCE
+      ENDIF
+   ENDIF
+   BEGIN SEQUENCE WITH {| e | Break( e ) }
+      hb_gtInfo( HB_GTI_FONTNAME, cWant )
+      s_lBpFontSet := .T.
+      nH := hb_gtInfo( HB_GTI_FONTSIZE )
+      IF ValType( nH ) == "N" .AND. nH > 0
+         /* the same height: this rebuilds the font in the new face and does not
+          * move the size. Before the first paint there is nothing to rebuild. */
+         hb_gtInfo( HB_GTI_FONTSIZE, nH )
+         BpSetVgaPalette()
+      ENDIF
+      lOk := .T.
+   RECOVER
+      /* driver without support: continue with the normal font */
+      lOk := .F.
+   END SEQUENCE
+RETURN lOk
+
+/* Write the CELL the driver must draw with. Two items and an ORDER, measured in
+ * gtwvgd.c: HB_GTI_FONTWIDTH is only STORED (a negative value means "the natural
+ * width of the face"), and HB_GTI_FONTSIZE rebuilds the font -with the width
+ * already stored- and then resizes the window, so the width goes FIRST and the
+ * height is the one that applies. That rebuild resets the RGB palette of the
+ * driver, hence the palette is installed again in the same breath, exactly like
+ * BpApplyFont() does. A driver without these items just keeps its own cell. */
+STATIC FUNCTION BpCellApply( aCell )
+   LOCAL lOk := .F.
+   IF Empty( aCell )
+      RETURN .F.
+   ENDIF
+   IF s_nBpCellNatH <= 0
+      /* the FIRST write is the only chance to learn the natural cell of the
+       * driver: after it, the height read back is ours */
+      s_nBpCellNatH := hb_gtInfo( HB_GTI_FONTSIZE )
+   ENDIF
+   BEGIN SEQUENCE WITH {| e | Break( e ) }
+      /* the width goes NEGATIVE on purpose: gtwvgd.c only honours the width it
+       * is given for the CELL when it is negative (PTEXTSIZE.x = -fontWidth);
+       * with a positive one it falls back to the natural width of the face, and
+       * the grid then covers only part of the desktop */
+      hb_gtInfo( HB_GTI_FONTWIDTH, -aCell[ 1 ] )
+      hb_gtInfo( HB_GTI_FONTSIZE, aCell[ 2 ] )
+      s_lBpCellSet := .T.
+      BpSetVgaPalette()
+      BpLog( "cell: asked " + LTrim( Str( aCell[ 1 ] ) ) + "x" + LTrim( Str( aCell[ 2 ] ) ) + ;
+             " client " + LTrim( Str( W32CLIENTW() ) ) + "x" + LTrim( Str( W32CLIENTH() ) ) + ;
+             " window " + LTrim( Str( W32WINDOWW() ) ) + "x" + LTrim( Str( W32WINDOWH() ) ) )
+      lOk := .T.
+   RECOVER
+      lOk := .F.
+   END SEQUENCE
+RETURN lOk
+
+/* T2 (S2 of odd/tasks/font-chain-maximize.md): the program ALWAYS opens filling
+ * the working area of the desktop.
+ *
+ * WHY THE CELL GROWS AND WINDOWS IS NOT ASKED TO MAXIMIZE, read in gtwvgd.c and
+ * in this repo: WM_PAINT maps the paint rectangle to cells with the cell size of
+ * the driver (hb_gt_wvt_GetColRowFromXYRect) and paints NOTHING outside the grid,
+ * and BpCellFromPoint() of bp_win32.c maps client pixels to cells with
+ * GetClientRect(). A window grown on its own would leave an unpainted strip and
+ * put every click on the wrong cell. Growing the CELL makes the driver size the
+ * window itself (ResetWindowSize: rows x cell), so the client rect and the grid
+ * keep matching and neither the painter nor the mouse hook has to know.
+ *
+ * It runs BEFORE the first paint, so the splash and every screen come up already
+ * on the desktop-sized grid. Nothing is persisted on purpose: the cell is
+ * derived from THIS desktop on every start, because a saved size lies as soon as
+ * the window does not fit. A window that does not exist yet is not an error -the
+ * driver sizes it when it creates it- and a driver without these items just
+ * keeps its own cell.
+ *
+ * MEASURED (1920x1040 desktop, _reversing/verifica-font-chain-maximize.ps1): the
+ * driver builds a cell slightly SMALLER than the one it is asked for -15 px wide
+ * for a 16 request, 22 px tall for a 23 request-, so the window it sizes comes
+ * out short. The deficit is compensated ONCE, with the client rect of the real
+ * window as evidence, and never beyond what the desktop holds: the driver does
+ * not clamp the window, so asking for more blind would push it off the screen. */
+FUNCTION BpMaxWindow()
+   LOCAL aCell, aWant, nCols := MaxCol() + 1, nRows := MaxRow() + 1
+   LOCAL nAvW := W32WORKAREAW(), nAvH := W32WORKAREAH()
+   LOCAL nFrW := BP_WIN_FRAME_W, nFrH := BP_WIN_FRAME_H
+   LOCAL nCw, nCh, nAw, nAh
+   aCell := UiCellFit( nAvW - nFrW, nAvH - nFrH, nCols, nRows )
+   IF Empty( aCell ) .OR. ! BpCellApply( aCell )
+      RETURN .F.
+   ENDIF
+   nCw := W32CLIENTW()
+   nCh := W32CLIENTH()
+   IF nCw > 0 .AND. nCh > 0 .AND. W32WINDOWW() > nCw
+      /* Second pass, with what the real window says instead of the guess: the
+       * frame it adds is measured, and the cell the driver really built (it
+       * answers a bit SMALLER than it was asked for -15 px wide and 22 px tall
+       * for a 16x23 request on this desktop-) is added back to the budget, so
+       * the deficit is not paid twice. */
+      nFrW := W32WINDOWW() - nCw
+      nFrH := W32WINDOWH() - nCh
+      nAw := Int( nCw / nCols )
+      nAh := Int( nCh / nRows )
+      aWant := UiCellFit( nAvW - nFrW + ( aCell[ 1 ] - nAw ), ;
+                          nAvH - nFrH + ( aCell[ 2 ] - nAh ), nCols, nRows )
+      IF ! Empty( aWant ) .AND. ! ( aWant[ 1 ] == nAw .AND. aWant[ 2 ] == nAh )
+         BpCellApply( aWant )
+         IF W32WINDOWW() > nAvW .OR. W32WINDOWH() > nAvH
+            /* bigger than the desktop: the first cell was the right one, and
+             * the driver does not clamp a window that hangs off the screen */
+            BpCellApply( aCell )
+         ENDIF
+      ENDIF
+   ENDIF
+   BpLog( "window: area " + LTrim( Str( nAvW ) ) + "x" + LTrim( Str( nAvH ) ) + ;
+          " frame " + LTrim( Str( nFrW ) ) + "x" + LTrim( Str( nFrH ) ) + ;
+          " cell " + hb_ValToExp( aCell ) + " client " + ;
+          LTrim( Str( W32CLIENTW() ) ) + "x" + LTrim( Str( W32CLIENTH() ) ) + " window " + ;
+          LTrim( Str( W32WINDOWW() ) ) + "x" + LTrim( Str( W32WINDOWH() ) ) )
+RETURN W32WINDOWW() > 0 .AND. W32WINDOWW() <= nAvW .AND. W32WINDOWH() <= nAvH .AND. ;
+       W32CLIENTW() >= ( Int( nAvW / nCols ) - 1 ) * nCols
+
+/* S3 of odd/tasks/font-chain-maximize.md: the setting in force, applied to the
+ * driver. It is what `F6 > GlobalSet` and `Commander > Commands` call after
+ * switching `Maximized`; BpMaxWindow() only sizes the window and answers whether
+ * it managed to. */
+FUNCTION BpMaxApply()
+   IF UiMaxOn()
+      RETURN BpMaxWindow()
+   ENDIF
+RETURN BpMaxRestore()
+
+/* `Maximized` OFF: give the driver back the cell it had before this session grew
+ * it - the width back to "the natural one of the face" (0 in HB_GTI_FONTWIDTH,
+ * which is where gtwvgd.c falls back to tm.tmAveCharWidth) and the height it
+ * reported the first time. A session that never grew it has nothing to undo and
+ * does not touch the driver, so an OFF by default is byte for byte the program
+ * of before. The rebuild resets the RGB palette, hence the same re-install. */
+FUNCTION BpMaxRestore()
+   LOCAL lOk := .F.
+   IF ! s_lBpCellSet
+      RETURN .F.
+   ENDIF
+   BEGIN SEQUENCE WITH {| e | Break( e ) }
+      hb_gtInfo( HB_GTI_FONTWIDTH, 0 )
+      hb_gtInfo( HB_GTI_FONTSIZE, s_nBpCellNatH )
+      s_lBpCellSet := .F.
+      BpSetVgaPalette()
+      lOk := .T.
+   RECOVER
+      lOk := .F.
+   END SEQUENCE
+   BpLog( "window: maximized off, cell of the driver restored: " + ;
+          LTrim( Str( W32CLIENTW() ) ) + "x" + LTrim( Str( W32CLIENTH() ) ) )
+RETURN lOk
+
+/* F6 > GlobalSet and Commander > Commands: the same switch, in ONE place, so the
+ * two menus cannot apply different things. */
+FUNCTION BpGlobToggleMax()
+   UiMaxSet( ! UiMaxOn() )
+   BpMaxApply()
+   BpLog( "maximized: " + iif( UiMaxOn(), "ON", "OFF" ) )
+RETURN NIL
+
+/* S3 of odd/tasks/zoom-ctrl-plus-minus.md: the biggest cell this desktop can
+ * draw, ALONG WITH the frame of the window (borders and caption), which is the
+ * budget the cells must fit in.
+ *
+ * The frame is measured on the real window when there is one and falls back to
+ * BP_WIN_FRAME_W/H when the window does not exist yet, the same rule BpMaxWindow()
+ * uses. Answers {} when the desktop makes no sense, and the caller then leaves
+ * the window alone. */
+STATIC FUNCTION BpCellFit()
+   LOCAL nFrW := BP_WIN_FRAME_W, nFrH := BP_WIN_FRAME_H
+   IF W32CLIENTW() > 0 .AND. W32WINDOWW() > W32CLIENTW()
+      nFrW := W32WINDOWW() - W32CLIENTW()
+      nFrH := W32WINDOWH() - W32CLIENTH()
+   ENDIF
+RETURN UiCellFit( W32WORKAREAW() - nFrW, W32WORKAREAH() - nFrH, ;
+                  MaxCol() + 1, MaxRow() + 1 )
+
+/* S2 of odd/tasks/zoom-ctrl-plus-minus.md: ONE stroke of `Ctrl+'+'` / `Ctrl+'-'`
+ * - the resize of the whole screen that works in the Harbour Commander and in
+ * the DB manager (Browse edit).
+ *
+ * WHY THE HOOK AND NOT `Inkey()`, measured on this build with `BP_DEBUG=1`: both
+ * chords of the main keyboard arrive as the SAME code 31, which inkey.ch
+ * documents as `Ctrl-PgUp, Ctrl-Hyphen` - and Ctrl+PgUp is "ten entries up" in
+ * the Commander. The keypad ones do have codes of their own (400/398), but the
+ * main keyboard is the one everybody has, so bp_win32.c records the stroke and
+ * the loop drops the Inkey() copy of the SAME stroke, exactly like Ctrl+C and
+ * Ctrl+Left already do (AGENTS.md traps 58, 71 and 92).
+ *
+ * The step lives in UiZoomCell() (pure, one pixel per axis, clamped to the cell
+ * the canvas can be drawn with and to the biggest one that FITS the desktop,
+ * which is what BpCellFit() answers: the driver does not clamp the window). After
+ * the resize the `Maximized` switch is told the truth - exactly at the fit is
+ * maximized, anything else is not -, so F6 and Commands say what is on screen.
+ * Nothing is persisted: the cell is a session thing, on purpose (a saved size
+ * lies as soon as the window does not fit).
+ *
+ * Answers .T. whenever the stroke WAS a resize chord - also when it could not
+ * resize because the cell is already at that end -. The loop needs that: the
+ * stroke is dropped from `Inkey()`, and its code (31) is the one of Ctrl+PgUp, so
+ * not dropping it would move ten rows after a resize that changed nothing. */
+FUNCTION BpZoomStep()
+   LOCAL n := W32ZOOMKEY(), aFit, aCell, aAsk, nCw, nCh, nTry, lRes := .F.
+   IF n == 0
+      RETURN .F.
+   ENDIF
+   aFit := BpCellFit()
+   nCw := W32CLIENTW()
+   nCh := W32CLIENTH()
+   IF Empty( aFit ) .OR. nCw <= 0 .OR. nCh <= 0
+      RETURN .T.
+   ENDIF
+   /* the cell the driver is drawing RIGHT NOW, measured on its client rect: it
+    * may be the one this session asked for or the natural one of the face */
+   aCell := { Int( nCw / ( MaxCol() + 1 ) ), Int( nCh / ( MaxRow() + 1 ) ) }
+   /* MEASURED: the driver builds a cell a pixel or two SMALLER than the one it is
+    * asked for on the HEIGHT (asking 21 px tall gives the same font as 22), so a
+    * one-pixel stroke can be swallowed and the screen would not move. The stroke
+    * keeps stepping the HEIGHT -the master axis of UiZoomCell(), the width follows
+    * it proportionally- until the cell the driver built IS the one the rule asked
+    * for, bounded to four tries and clamped by UiZoomCell() itself: ONE keystroke
+    * is ONE visible and proportional step. That is why the loop does not stop when
+    * "something moved": stopping there is exactly the defect the user reported
+    * (`Ctrl+'-'` that only squeezed the screen sideways). */
+   aAsk := aCell
+   /* the intermediate rebuilds happen INSIDE a paint block: each write of
+    * HB_GTI_FONTSIZE rebuilds the font and asks the driver to refresh, and doing
+    * that three or four times paints the old content at several geometries (the
+    * flashing and the cut text the user reported). One refresh at the end, and the
+    * caller repaints the whole screen right after - see HcZoomStep() and the
+    * CoreBrowse() loop. */
+   UiPaintBegin()
+   FOR nTry := 1 TO 4
+      aAsk := UiZoomCell( aAsk, n, aFit )
+      IF Empty( aAsk )
+         EXIT
+      ENDIF
+      IF ! BpCellApply( aAsk )
+         EXIT
+      ENDIF
+      IF Int( W32CLIENTH() / ( MaxRow() + 1 ) ) == aAsk[ 2 ]
+         lRes := .T.
+         EXIT
+      ENDIF
+   NEXT
+   UiPaintEnd()
+   IF ! lRes .AND. ( W32CLIENTW() != nCw .OR. W32CLIENTH() != nCh )
+      lRes := .T.
+   ENDIF
+   IF ! lRes
+      RETURN .T.
+   ENDIF
+   aCell := { Int( W32CLIENTW() / ( MaxCol() + 1 ) ), Int( W32CLIENTH() / ( MaxRow() + 1 ) ) }
+   UiMaxSet( aCell[ 1 ] == aFit[ 1 ] .AND. aCell[ 2 ] == aFit[ 2 ] )
+   BpLog( "zoom: " + hb_ValToExp( aCell ) + " (asked " + hb_ValToExp( aAsk ) + ;
+          ", fit " + hb_ValToExp( aFit ) + "), maximized: " + ;
+          iif( UiMaxOn(), "ON", "OFF" ) )
+RETURN .T.
+
+/* S3 of odd/tasks/zoom-ctrl-plus-minus.md: the REGISTRY key that remembers the
+ * window. `[HKCU]\Software\hwBro\Window`, one DWORD per figure.
+ *
+ * It is the registry and not hwbro.ini on purpose: the cell of the resize and the
+ * place of the window on the screen are facts of THIS MACHINE (this monitor, this
+ * desktop), while the .ini travels with the installation and holds the choices of
+ * the user (theme, face, driver...). A machine with two monitors or with the task
+ * bar moved changes the meaning of a saved position without anybody touching the
+ * configuration. */
+#define BP_REG_WIN  "Software\hwBro\Window"
+
+/* Leaving the program: write what the window looks like NOW - the cell the driver
+ * is really drawing (measured on the client rect, not the one we asked for) and
+ * the outer corner on the screen. Nothing here is critical: a machine that denies
+ * the write only means the next start comes up with the defaults, like before. */
+FUNCTION BpWinSave()
+   LOCAL nCw := W32CLIENTW(), nCh := W32CLIENTH(), lOk := .T.
+   IF nCw <= 0 .OR. nCh <= 0
+      RETURN .F.
+   ENDIF
+   lOk := ( W32REGSETN( BP_REG_WIN, "CellW", Int( nCw / ( MaxCol() + 1 ) ) ) == 1 )
+   lOk := ( W32REGSETN( BP_REG_WIN, "CellH", Int( nCh / ( MaxRow() + 1 ) ) ) == 1 ) .AND. lOk
+   lOk := ( W32REGSETN( BP_REG_WIN, "X", W32WINDOWX() ) == 1 ) .AND. lOk
+   lOk := ( W32REGSETN( BP_REG_WIN, "Y", W32WINDOWY() ) == 1 ) .AND. lOk
+   BpLog( "window saved: cell " + LTrim( Str( Int( nCw / ( MaxCol() + 1 ) ) ) ) + "x" + ;
+          LTrim( Str( Int( nCh / ( MaxRow() + 1 ) ) ) ) + " at " + ;
+          LTrim( Str( W32WINDOWX() ) ) + "," + LTrim( Str( W32WINDOWY() ) ) + ;
+          iif( lOk, "", " (the registry refused it)" ) )
+RETURN lOk
+
+/* Starting the program: what the LAST run left. It goes AFTER BpMaxApply(), so the
+ * saved cell wins over the desktop-sized one - a `Maximized` that is ON and a saved
+ * cell that is smaller can only mean the user resized after the switch, and the
+ * switch is told the truth here (exactly at the fit is ON, anything else OFF).
+ *
+ * Both halves are clamped by the pure rules of bp_ui.prg: the cell to what this
+ * desktop can draw (UiCellSaved) and the position to one that is still visible
+ * (UiWinPosOk) - a window parked on a monitor that is gone would come up off the
+ * screen. With nothing saved, or nothing usable, this is a no-op and the program
+ * opens exactly as it did before this option existed. */
+FUNCTION BpWinRestore()
+   LOCAL aFit, aCell, nX, nY, waX, waY, waW, waH, lOk := .F.
+   aFit := BpCellFit()
+   IF Empty( aFit )
+      RETURN .F.
+   ENDIF
+   /* the CELL of the resize. At this point of the start the window may not exist
+    * yet (GTWVG creates it with the first paint), so there is nothing to compare
+    * against: the saved cell is applied as it comes from UiCellSaved(). */
+   aCell := UiCellSaved( W32REGGETN( BP_REG_WIN, "CellW" ), ;
+                         W32REGGETN( BP_REG_WIN, "CellH" ), aFit )
+   IF ! Empty( aCell )
+      IF W32CLIENTW() <= 0 .OR. ;
+         aCell[ 1 ] != Int( W32CLIENTW() / ( MaxCol() + 1 ) ) .OR. ;
+         aCell[ 2 ] != Int( W32CLIENTH() / ( MaxRow() + 1 ) )
+         IF BpCellApply( aCell )
+            UiMaxSet( aCell[ 1 ] == aFit[ 1 ] .AND. aCell[ 2 ] == aFit[ 2 ] )
+            lOk := .T.
+         ENDIF
+      ENDIF
+   ENDIF
+   /* the PLACE of the window: it is VALIDATED now and MOVED when the window exists
+    * (BpWinPlace(), called by the splash as soon as it paints and by the main
+    * loop). A window parked on a monitor that is gone would come up off the
+    * screen, so the rule is: at least ONE WHOLE CELL of it has to end up inside the
+    * working area of THIS desktop (UiWinPosOk()). The size used for the test is
+    * the one the window is going to have - cell x 120 x 44 plus the frame -, not a
+    * placeholder: with the client rect of a window that does not exist yet the
+    * check would be far more permissive than the rule it implements. */
+   waX := W32WORKAREAX()
+   waY := W32WORKAREAY()
+   waW := W32WORKAREAW()
+   waH := W32WORKAREAH()
+   nX := W32REGGETN( BP_REG_WIN, "X" )
+   nY := W32REGGETN( BP_REG_WIN, "Y" )
+   IF Empty( aCell )
+      aCell := aFit
+   ENDIF
+   IF ( nX != 0 .OR. nY != 0 ) .AND. ;
+      UiWinPosOk( nX, nY, ;
+                  aCell[ 1 ] * ( MaxCol() + 1 ) + BP_WIN_FRAME_W, ;
+                  aCell[ 2 ] * ( MaxRow() + 1 ) + BP_WIN_FRAME_H, ;
+                  aCell[ 1 ], aCell[ 2 ], ;
+                  waX, waY, waW, waH )
+      s_nBpWinX := nX
+      s_nBpWinY := nY
+      s_lBpWinPos := .T.
+      BpWinPlace()
+   ENDIF
+   BpLog( "window restored: cell " + hb_ValToExp( aCell ) + " at " + ;
+          LTrim( Str( W32WINDOWX() ) ) + "," + LTrim( Str( W32WINDOWY() ) ) + ;
+          iif( s_lBpWinPos, " (the window is not here yet)", "" ) )
+RETURN lOk
+
+/* S3 of odd/tasks/zoom-ctrl-plus-minus.md: the saved position waits here until the
+ * window exists. Called from the main loop - one comparison per pass until it
+ * happened - because at the start GTWVG has not created the window yet and
+ * SetWindowPos() on nothing is not a move. */
+FUNCTION BpWinPlace()
+   LOCAL lRes
+   IF ! s_lBpWinPos .OR. W32WINDOWW() <= 0
+      RETURN .F.
+   ENDIF
+   lRes := ( W32WINDOWMOVE( s_nBpWinX, s_nBpWinY ) == 1 )
+   IF lRes
+      s_lBpWinPos := .F.
+   ENDIF
+   BpLog( "window placed at " + LTrim( Str( s_nBpWinX ) ) + "," + ;
+          LTrim( Str( s_nBpWinY ) ) + " -> " + LTrim( Str( W32WINDOWX() ) ) + "," + ;
+          LTrim( Str( W32WINDOWY() ) ) + iif( lRes, " ok", " (refused)" ) )
+RETURN lRes
 
 /* Key injection for automated tests:
  * set BP_AUTOKEYS=F2,ENTER,F8      (names or numeric codes separated by commas) */
@@ -632,6 +1171,12 @@ STATIC PROCEDURE BpSplash()
    @ nBt + 1, nBl + Int( nBtnW / 2 ) - 1 SAY "OK"
    SetColor( UI_C_DESKTOP )
    UiPaintEnd()
+
+   /* S3 of odd/tasks/zoom-ctrl-plus-minus.md: the window EXISTS from this first
+    * paint on, so this is where the place the registry remembered is applied,
+    * before the user sees anything else - splash included -. BpWinPlace() does
+    * nothing when there is no saved place. */
+   BpWinPlace()
 
    /* Without a timer: the splash stays on screen until the user presses any
     * key, or clicks the OK button with the mouse (S1). Every cell of the ten by
@@ -940,6 +1485,7 @@ STATIC FUNCTION BpMenus()
    LOCAL cNoDb := iif( lAny, "", "D" )             /* no database: option not available */
    LOCAL cNoMulti := iif( lMulti, "", "D" )
    LOCAL cR := "R"                                 /* keeps the menu open (repaints the value) */
+   LOCAL cFont := iif( Empty( UiFontName() ), UiFontDefLabel(), UiFontName() )
 RETURN { ;
    { ;
       { "~H~elp",            "H",       {|| BpHelp() } }, ;
@@ -1021,7 +1567,9 @@ RETURN { ;
       { "~S~oftseek is " + iif( CoreSoftSeek(), "ON", "OFF" ), "Alt-Q", {|| BpGlobToggleSoftSeek() } }, ;
       { "", "", NIL }, ;
       { "~T~heme Colors...", "", {|| BpThemeColors() } }, ;
-      { "Sa~V~e Configuration", "", {|| BpCfgSave() } } ;
+      { "Sa~V~e Configuration", "", {|| BpCfgSave() } }, ;
+      { "~F~ont: " + cFont, "", {|| BpGlobFont() } }, ;
+      { UiMaxLabel(), "", {|| BpGlobToggleMax() } } ;
    }, ;
    { ;
       { "~S~eek",          "Alt-S",   {|| BpRecSeek() } }, ;

@@ -130,6 +130,40 @@ STATIC s_nUiTheme := 1
  * never calls hb_gtInfo() itself (S8). */
 STATIC s_bUiThemePal := NIL
 
+/* ---------- the FACE of the driver (odd/tasks/font-option.md) ----------
+ * The user asked "se podria cambiar el tipo de letra a la aplicacion?" and then
+ * that the choice be configurable and persistent in hwbro.ini. The SIZE is out
+ * of scope on purpose: HB_GTI_FONTSIZE/HB_GTI_FONTWIDTH are honoured only when
+ * the whole window fits in the working area of the desktop, and when it does
+ * not the request is dropped IN SILENCE (measured: 31 assertions of
+ * _reversing/font-probe). A saved size would be a setting that lies. The FACE
+ * alone is always honoured, and it moves the drawing and the cell with it
+ * (Courier New 7x15 -> Consolas 8x15 on this desktop).
+ *
+ * The list is CURATED and there is no free text, for a MEASURED reason: a raster
+ * family is accepted by the driver in silence and breaks the UI - with
+ * `Terminal` the row of box characters came out with 0 ink pixels, because with
+ * FONTA_DRAWBOX (the attribute that keeps the box on the cell) that face draws
+ * nothing. So a name that is not in this list is refused, exactly like an
+ * unknown theme.
+ *
+ * The state lives HERE - a STATIC of this module, next to the theme - because a
+ * STATIC of bp_cfg.prg would be unreachable from bp_cmds.prg. "" means the
+ * DEFAULT of the driver, which is exactly the behaviour the program had before
+ * this option existed. Reading and writing hwbro.ini is bp_cfg.prg's business
+ * and applying the face to the driver is hwbro.prg's (this module never calls
+ * hb_gtInfo(), the same rule the palette follows, so the three headless banks
+ * keep linking it unchanged). */
+STATIC s_cUiFont := ""
+
+/* S3 of odd/tasks/font-chain-maximize.md: does the program open MAXIMIZED? It
+ * starts ON - the user asked for "siempre maximizado" - and F6 > GlobalSet and
+ * Commander > Commands switch it; `Save Configuration` writes it as `maximized=`
+ * of `[appearance]`. The state lives HERE so both menus and the headless bank
+ * read one truth; applying it to the driver is BpMaxApply() of hwbro.prg, the
+ * only module that talks to hb_gtInfo(). */
+STATIC s_lUiMax := .T.
+
 /* ---------- per-slot colour EXCEPTIONS (odd/tasks/theme-color-overrides.md) --
  * An exception is the pair the user pinned for ONE slot of `bp_def.ch` on top of
  * whatever theme is active, and it survives a theme switch on purpose: it is a
@@ -2609,6 +2643,302 @@ FUNCTION UiClipApply( nWhat, cBuf, nFrom, nTo, lDigitsOnly, lUpper, cAccept, cMa
    ENDCASE
 RETURN NIL
 
+/* ---------- the face of the driver (F6 > Font) ---------- */
+
+/* The faces the program offers: monospaced TrueType families that draw the box
+ * characters and the blocks with FONTA_DRAWBOX, in alphabetical order. A raster
+ * family (Terminal, Fixedsys, System, Small Fonts) is NOT in this list: the
+ * driver takes the name and then paints nothing for the box characters, which
+ * is the measured reason the list exists at all. */
+FUNCTION UiFontList()
+RETURN { "Cascadia Mono", ;
+         "Consolas", ;
+         "Courier New", ;
+         "DejaVu Sans Mono", ;
+         "Liberation Mono", ;
+         "Lucida Console" }
+
+/* Label of the first row of the select of `F6 > Font`: the default of the
+ * driver, which is what the program uses when no face was ever chosen. */
+FUNCTION UiFontDefLabel()
+RETURN "(driver default)"
+
+/* T1 (S1 of font-chain-maximize.md): the faces the program TRIES, in order, when
+ * the one it starts with is not installed in this machine. The user asked for
+ * this chain by name: `Liberation Mono` first, `Consolas` when that one is not
+ * there, and the default of the driver when neither is (UiFontFallback()). Every
+ * row is part of UiFontList(), because a face the select cannot offer would
+ * leave F6 > Font on a row that cannot be selected. */
+FUNCTION UiFontChain()
+RETURN { "Liberation Mono", ;
+         "Consolas" }
+
+/* S9 of font-option.md: THE face the program uses when `hwbro.ini` says nothing.
+ * It is the FIRST row of UiFontChain(), so the chain and the default cannot
+ * disagree. If this machine does not have it, the program walks the rest of the
+ * chain and only then falls back to the face of the driver (BpApplyFont() of
+ * hwbro.prg, which is the only module that talks to the driver). */
+FUNCTION UiFontDefault()
+RETURN UiFontChain()[ 1 ]
+
+/* T1 (S1 of font-chain-maximize.md): WHICH face of the chain this machine can
+ * actually draw. `bHere` is the existence test - BpFontHere() of hwbro.prg,
+ * which is the module that asks Windows - and it is handed in as a BLOCK so the
+ * headless bank pins the whole rule with no window and no W32FONTEXISTS().
+ *
+ * Answers the first face of the chain that IS there, starting AT the face in
+ * force, and "" - the default of the driver - when none of them is. An empty
+ * name is that driver default already and never enters the chain, so the caller
+ * can apply the answer without asking anything else.
+ *
+ * The walk begins at the current row on purpose: a saved `font=Consolas` whose
+ * face disappeared from the machine goes on to the end of the chain instead of
+ * jumping backwards to a face the user did not pick. A name OUTSIDE the chain has
+ * no row and is answered AS WRITTEN when the machine has it - the program does
+ * not second-guess a face that was written by hand - and as the driver when it
+ * does not, because no chain row can stand in for it. */
+FUNCTION UiFontFallback( cCur, bHere )
+   LOCAL aCh := UiFontChain(), i, nFrom := 0
+   IF ValType( cCur ) != "C" .OR. Empty( AllTrim( cCur ) )
+      RETURN ""
+   ENDIF
+   cCur := AllTrim( cCur )
+   IF ValType( bHere ) != "B"
+      RETURN cCur
+   ENDIF
+   FOR i := 1 TO Len( aCh )
+      IF Upper( aCh[ i ] ) == Upper( cCur )
+         nFrom := i
+         EXIT
+      ENDIF
+   NEXT
+   IF nFrom == 0
+      RETURN iif( Eval( bHere, cCur ), cCur, "" )
+   ENDIF
+   FOR i := nFrom TO Len( aCh )
+      IF Eval( bHere, aCh[ i ] )
+         RETURN aCh[ i ]
+      ENDIF
+   NEXT
+RETURN ""
+
+/* Startup: the session BEGINS on the program default, not on the face of the
+ * driver. BpCfgLoad() runs right after and has the last word, so a saved
+ * `font=` wins over this - including an empty one, which means "(driver
+ * default)" on purpose, the way Save Configuration writes it. */
+FUNCTION UiFontInit()
+   s_cUiFont := UiFontDefault()
+RETURN NIL
+
+/* The face in force; "" for the default of the driver. */
+FUNCTION UiFontName()
+RETURN s_cUiFont
+
+/* Position of a face inside the list of UiFontList() (or inside a list handed
+ * over), 0 when it is not there - and the default of the driver answers 0 too,
+ * because it is not a row of the table. Without case, so a hand-edited
+ * `font=consolas` in hwbro.ini still resolves to its row and to the canonical
+ * spelling of the list. This is the index the select of the F6 opens on. */
+FUNCTION UiFontIdx( cName, aList )
+   LOCAL i, cWant, c
+   IF ValType( cName ) != "C"
+      RETURN 0
+   ENDIF
+   IF ! HB_ISARRAY( aList )
+      aList := UiFontList()
+   ENDIF
+   cWant := Upper( AllTrim( cName ) )
+   IF Empty( cWant )
+      RETURN 0
+   ENDIF
+   FOR i := 1 TO Len( aList )
+      IF ValType( aList[ i ] ) != "C"
+         LOOP
+      ENDIF
+      c := Upper( AllTrim( aList[ i ] ) )
+      IF c == cWant
+         RETURN i
+      ENDIF
+   NEXT
+RETURN 0
+
+/* Choose the face of the session. An EMPTY name is always valid and means "back
+ * to the default of the driver"; a name that is not in UiFontList() is REFUSED
+ * with .F. and changes NOTHING, which is the rule a hand-edited hwbro.ini needs
+ * (a raster face cannot reach the driver through this door). The name is stored
+ * AS THE LIST SPELLS IT, so the screen, the file and the driver cannot disagree
+ * on the case. Applying it to the driver is BpApplyFont() of hwbro.prg. */
+FUNCTION UiFontSet( cName )
+   LOCAL n
+   IF ValType( cName ) != "C"
+      RETURN .F.
+   ENDIF
+   cName := AllTrim( cName )
+   IF Empty( cName )
+      s_cUiFont := ""
+      RETURN .T.
+   ENDIF
+   n := UiFontIdx( cName )
+   IF n == 0
+      RETURN .F.
+   ENDIF
+   s_cUiFont := UiFontList()[ n ]
+RETURN .T.
+
+/* T2 (S2 of font-chain-maximize.md): the CELL that makes the grid fill the
+ * working area of the desktop, which is what "the program always runs
+ * maximized" means here. Answers { nWidth, nHeight } in pixels, or {} when the
+ * arguments make no sense (the caller then leaves the window alone).
+ *
+ * WHY THE CELL AND NOT ShowWindow( SW_MAXIMIZE ), measured in gtwvgd.c: the
+ * driver paints a paint-rectangle by mapping pixels to cells with its own cell
+ * size (hb_gt_wvt_GetColRowFromXYRect) and paints NOTHING outside the grid, and
+ * the window hook of bp_win32.c maps client pixels to cells with
+ * GetClientRect(). A window grown without growing the cell therefore leaves an
+ * unpainted strip and puts every click on the wrong cell. Growing the cell makes
+ * the driver size the WINDOW (ResetWindowSize: rows x cell), so the client rect
+ * and the grid keep matching and nothing else has to change.
+ *
+ * The result is clamped so a silly desktop cannot ask for a cell no font can
+ * draw; the maximum is generous on purpose (a 4K screen wants a big cell). */
+FUNCTION UiCellFit( nAvailW, nAvailH, nCols, nRows )
+   LOCAL nW, nH
+   IF ValType( nAvailW ) != "N" .OR. ValType( nAvailH ) != "N" .OR. ;
+      ValType( nCols ) != "N" .OR. ValType( nRows ) != "N"
+      RETURN {}
+   ENDIF
+   IF nAvailW <= 0 .OR. nAvailH <= 0 .OR. nCols <= 0 .OR. nRows <= 0
+      RETURN {}
+   ENDIF
+   nW := Int( nAvailW / nCols )
+   nH := Int( nAvailH / nRows )
+   nW := Max( BP_CELL_MIN_W, Min( BP_CELL_MAX_W, nW ) )
+   nH := Max( BP_CELL_MIN_H, Min( BP_CELL_MAX_H, nH ) )
+RETURN { nW, nH }
+
+/* S3 of odd/tasks/font-chain-maximize.md: the maximized window as a SETTING the
+ * user can switch off. It starts ON (the user asked for "siempre maximizado"),
+ * the two menus that switch it read the same state and the same label, and the
+ * value is saved as `maximized=` by Save Configuration. */
+FUNCTION UiMaxInit()
+   s_lUiMax := .T.
+RETURN NIL
+
+FUNCTION UiMaxOn()
+RETURN s_lUiMax
+
+/* Only a logical moves it: a typo in hwbro.ini is not an order, exactly like the
+ * other switches of the GlobalSet, so the state stays where it is and answers
+ * .F. */
+FUNCTION UiMaxSet( l )
+   IF ValType( l ) == "L"
+      s_lUiMax := l
+      RETURN .T.
+   ENDIF
+RETURN .F.
+
+/* The row of BOTH menus - `F6 > GlobalSet` and the Commander `Commands` - so one
+ * cannot say ON while the other says OFF. The hot letter is `X`, free in the two
+ * menus (F6 spends D R O P C I S T V F and Commands T O F C). */
+FUNCTION UiMaxLabel()
+RETURN "Ma~X~imized: " + iif( s_lUiMax, "ON", "OFF" )
+
+/* S1 of odd/tasks/zoom-ctrl-plus-minus.md: ONE step of `Ctrl+'+'` / `Ctrl+'-'`,
+ * as a pure rule so the bank pins it with no window: from the cell in force and
+ * a direction (+1 grows, -1 shrinks), the cell after the stroke.
+ *
+ * THE HEIGHT IS THE MASTER AND THE WIDTH FOLLOWS IT, for the two directions, and a
+ * stroke ALWAYS moves BOTH axes. Measured reasons: the driver ROUNDS the height
+ * (asking 21 px builds the same font as 22, so a one-pixel step was visible only on
+ * the width and the screen "squeezed sideways" - the defect the user reported), and
+ * the grid is fixed at 120x44, so the only way to keep the picture's shape is to
+ * move the two axes together.
+ *
+ * ANY SCREEN PROPORTION is taken into account, because the reference is the cell
+ * that fits THIS desktop (aFit): on a 16:9 monitor that cell is wide (15x22 here)
+ * and the width drops with almost every step, while on a 5:4 LCD the width has only
+ * ~10 px of room and `round(alto x fitW / fitH)` repeats the same width every two
+ * or three heights. The rule prefers the PROPORTION to a forced pixel: the height
+ * always moves (that is the stroke), the width is EXACTLY the proportional one, and
+ * the drift from the shape of the screen is therefore zero at every size.
+ * Pushing the width by one pixel to make it move every time was tried and rejected:
+ * on a narrow screen it walks the width away from the proportion (two or three
+ * pixels of accumulated drift at the bottom of the range) and then a later step
+ * would have to GROW the width while shrinking the height.
+ *
+ * The result is clamped to the smallest cell the canvas can be drawn with and to
+ * the biggest one that fits (aFit): at either end nothing changes, and `{}` means
+ * "nothing to do", so the caller does not rebuild the font for nothing. One case
+ * still has work - the height already at the top but the width short of its
+ * proportion, which is what a cell clamped from the registry can look like -, and
+ * there the answer REPAIRS the width. */
+FUNCTION UiZoomCell( aCell, nDir, aFit )
+   LOCAL nW, nH
+   IF ! HB_ISARRAY( aCell ) .OR. Len( aCell ) != 2 .OR. ValType( nDir ) != "N" ;
+      .OR. nDir == 0 .OR. ! HB_ISARRAY( aFit ) .OR. Len( aFit ) != 2
+      RETURN {}
+   ENDIF
+   IF aFit[ 1 ] <= 0 .OR. aFit[ 2 ] <= 0
+      RETURN {}
+   ENDIF
+   nH := Max( BP_CELL_MIN_H, Min( aFit[ 2 ], aCell[ 2 ] + iif( nDir > 0, 1, -1 ) ) )
+   nW := Int( ( nH * aFit[ 1 ] ) / aFit[ 2 ] + 0.5 )
+   nW := Max( BP_CELL_MIN_W, Min( aFit[ 1 ], nW ) )
+   IF nW == aCell[ 1 ] .AND. nH == aCell[ 2 ]
+      RETURN {}
+   ENDIF
+RETURN { nW, nH }
+
+/* S5 of odd/tasks/zoom-ctrl-plus-minus.md: MAY this saved position be used on
+ * THIS desktop? The registry may hold a window that was parked on a monitor this
+ * machine no longer has, and moving the window there would leave it invisible -
+ * which is the one way of "remembering the place" that is worse than forgetting
+ * it.
+ *
+ * The rule is: at least ONE WHOLE CELL of the window has to end up inside the
+ * working area (waX, waY, waW, waH) - the useful part of the screen without the
+ * task bar -. "One cell" and not "one pixel": a corner 1 px inside the desktop
+ * passes a 1 px test and leaves the window with no caption and no way to grab it
+ * (the independent verification of this change caught exactly that).
+ *
+ * aWinW/aWinH are the size the window is going to have and aCellW/aCellH the cell
+ * of the moment, which is the unit the user can still see and click. Pure, so the
+ * bank pins it with made-up figures. */
+FUNCTION UiWinPosOk( nX, nY, nWinW, nWinH, nCellW, nCellH, waX, waY, waW, waH )
+   LOCAL nVisW, nVisH
+   IF ValType( nX ) != "N" .OR. ValType( nY ) != "N" .OR. ;
+      ValType( nWinW ) != "N" .OR. ValType( nWinH ) != "N" .OR. ;
+      ValType( nCellW ) != "N" .OR. ValType( nCellH ) != "N" .OR. ;
+      ValType( waX ) != "N" .OR. ValType( waY ) != "N" .OR. ;
+      ValType( waW ) != "N" .OR. ValType( waH ) != "N"
+      RETURN .F.
+   ENDIF
+   IF nWinW <= 0 .OR. nWinH <= 0 .OR. nCellW <= 0 .OR. nCellH <= 0
+      RETURN .F.
+   ENDIF
+   /* how much of the window would be seen, axis by axis */
+   nVisW := Min( nX + nWinW, waX + waW ) - Max( nX, waX )
+   nVisH := Min( nY + nWinH, waY + waH ) - Max( nY, waY )
+RETURN nVisW >= nCellW .AND. nVisH >= nCellH
+
+/* S3 of odd/tasks/zoom-ctrl-plus-minus.md: the CELL that the registry remembers,
+ * brought back to what this desktop can draw - never smaller than the canvas
+ * needs, never bigger than the fit - and {} when there is nothing usable saved
+ * (0 means "no value", which is what W32REGGETN() answers for a missing key).
+ * The saved pair is not trusted: a cell from another screen, or from a hand-edited
+ * registry, has to pass this door before it reaches the driver. */
+FUNCTION UiCellSaved( nW, nH, aFit )
+   LOCAL aCell
+   IF ValType( nW ) != "N" .OR. ValType( nH ) != "N" .OR. nW <= 0 .OR. nH <= 0
+      RETURN {}
+   ENDIF
+   IF ! HB_ISARRAY( aFit ) .OR. Len( aFit ) != 2
+      RETURN {}
+   ENDIF
+   aCell := { Max( BP_CELL_MIN_W, Min( aFit[ 1 ], Int( nW ) ) ), ;
+              Max( BP_CELL_MIN_H, Min( aFit[ 2 ], Int( nH ) ) ) }
+RETURN aCell
+
 /* ---------- the date format of the engine (F6 GlobalSet) ---------- */
 
 /* The fourteen pictures of the Date Format select (S2 of
@@ -3681,7 +4011,7 @@ RETURN 0
 
 FUNCTION UiPick( aItems, cTitle, nStart, nT, nL, nH, lHot )
    LOCAL nB, nR, nSel, nKey, i, cSave, nScroll := 1, nMax := 0
-   LOCAL nOldSel, nOldScroll, nHit
+   LOCAL nOldSel, nOldScroll, nHit, aPt, nIdx, nNotch
    LOCAL cOldCur
    DEFAULT cTitle TO "" ; DEFAULT nStart TO 1 ; DEFAULT nT TO -1
    DEFAULT lHot TO .F.
@@ -3731,6 +4061,13 @@ FUNCTION UiPick( aItems, cTitle, nStart, nT, nL, nH, lHot )
       UiPickRow( aItems, nScroll, nSel, nT, nL, nMax, i )
    NEXT
    DO WHILE .T.
+      /* The snapshot of what is on screen has to be taken BEFORE the wait: the
+       * mouse branches of the wait below change nSel, and a snapshot taken after
+       * it would say "nothing changed" and repaint nothing - the same trap the
+       * wheel of the field-selection screen had (AGENTS.md, "la rueda no
+       * repintaba"). With it here, the click, the wheel and the keys all reach
+       * the paint with the previous row in nOldSel. */
+      nOldSel := nSel ; nOldScroll := nScroll
       /* B2 (S4): the wait is in 50 ms slices so the close of the window is seen
        * even when no key arrives (Inkey( 0 ) would block it for ever); a slice
        * without a key does not repaint, so the box stays exactly as it was. */
@@ -3756,8 +4093,13 @@ FUNCTION UiPick( aItems, cTitle, nStart, nT, nL, nH, lHot )
           * every UiPick of the program, so the 23 callers get it at once. */
          aPt := UiClick()
          IF HB_ISARRAY( aPt )
+            /* nR is the WIDTH of the box and nL its left column, so the right
+             * edge is nL + nR. The test used to compare the column against nR
+             * alone: with a centred box (nL = 50, nR = 20) NO click on the list
+             * could ever pass it, so the mouse of every UiPick of the program
+             * did nothing - the row moved in the model and was never painted. */
             IF aPt[ 1 ] >= nT + 1 .AND. aPt[ 1 ] <= nT + nH .AND. ;
-               aPt[ 2 ] >= nL .AND. aPt[ 2 ] <= nR
+               aPt[ 2 ] >= nL .AND. aPt[ 2 ] <= nL + nR
                nIdx := nScroll + ( aPt[ 1 ] - nT ) - 1
                IF nIdx >= 1 .AND. nIdx <= Len( aItems )
                   nSel := nIdx
@@ -3767,15 +4109,22 @@ FUNCTION UiPick( aItems, cTitle, nStart, nT, nL, nH, lHot )
                   ENDIF
                ENDIF
             ENDIF
-            LOOP
+            /* the cursor moved: leave the wait so that the rows BELOW are
+             * repainted. A LOOP here jumped straight back to Inkey() before the
+             * repaint, so the click moved the cursor and NOTHING was drawn - the
+             * same trap the wheel of the field-selection screen had (AGENTS.md):
+             * any branch that changes nSel and leaves this loop round has to
+             * reach the paint. */
+            nKey := 0
+            EXIT
          ENDIF
          nNotch := UiMouseWheel()
          IF nNotch != 0
             nSel := Min( Max( 1, nSel - nNotch ), Len( aItems ) )
-            LOOP
+            nKey := 0
+            EXIT
          ENDIF
       ENDDO
-      nOldSel := nSel ; nOldScroll := nScroll
       DO CASE
       CASE nKey == K_ESC
          nSel := 0 ; EXIT
