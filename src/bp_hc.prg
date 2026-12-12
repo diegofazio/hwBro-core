@@ -649,8 +649,9 @@ STATIC s_aHcZip := { {}, {} }
 #define HC_LK_R_BTN1  12   /* `[ Link ]`                                        */
 #define HC_LK_R_BTN2  14   /* `[ Remove rule ]`, one blank row under `[ Link ]`  */
 #define HC_LK_R_BTN3  16   /* `[ Cancel ]`, one blank row under `[ Remove rule ]`*/
-#define HC_LK_R_HINT  18   /* `<Tab> Next  <Enter> Do  <Esc> Cancel`            */
-#define HC_LK_R_HELP  19   /* the help line under the buttons                    */
+#define HC_LK_R_HINT  18   /* `<Tab> Next  <Enter> Do  <Ctrl-S> Link  <Esc> Cancel`*/
+#define HC_LK_R_HINT2 20   /* `Alt` Quick key: the chord of every control of the box */
+#define HC_LK_R_HELP  21   /* the help line under the buttons                    */
 
 /* S3 of odd/tasks/hc-file-attributes.md: focus slots of the `File attributes`
  * dialog, in the order the focus walks them. All nine are always reachable (no
@@ -20169,13 +20170,23 @@ STATIC PROCEDURE HcProgBegin( cTitle, nTotal, cUnit )
 RETURN
 
 /* the counter line of the Commander's operations: "12 / 26 bytes  47%" with the
- * unit of the operation in the middle (it fits the 56 cells of the box) */
+ * unit of the operation in the middle (it fits the 56 cells of the box).
+ *
+ * S5 of odd/tasks/commander-link-copy-hotkeys.md: an UNKNOWN total is not
+ * "100 %". Before, a total of 0 painted "0 / 0 bytes  100 %" while the bytes
+ * grew, which is the lie the user reported; now the percentage says "--" until
+ * a total is known (HcLinkProgStep() adopts the one of the transfer), and the
+ * unit is always shown. */
 STATIC FUNCTION HcProgLine()
-   LOCAL nPct := iif( s_nHcProgTotal > 0, ;
-                      Min( 100, Int( s_nHcProgDone * 100 / s_nHcProgTotal ) ), 100 )
+   LOCAL cPct
+   IF s_nHcProgTotal > 0
+      cPct := LTrim( Str( Min( 100, Int( s_nHcProgDone * 100 / s_nHcProgTotal ) ) ) ) + "%"
+   ELSE
+      cPct := "--"
+   ENDIF
 RETURN PadL( LTrim( Str( s_nHcProgDone ) ), 12 ) + " / " + ;
        PadL( LTrim( Str( s_nHcProgTotal ) ), 12 ) + " " + s_cHcProgUnit + ;
-       PadL( LTrim( Str( nPct ) ) + "%", 6 )
+       PadL( cPct, 6 )
 
 /* adds nAdd to the progress; .T. means the operation was cancelled (the
  * injected hook of a test, or <Esc> on the progress bar). NOTE: without a
@@ -25564,10 +25575,25 @@ STATIC FUNCTION HcLinkWalkRemote( cRel, aFiles, aDirs )
 RETURN .T.
 
 /* bytes of a remote tree: the total of the progress bar (0 when the peer cannot
- * be asked, and then the bar just follows what arrives) */
+ * be asked, and then the bar just follows what arrives).
+ *
+ * S5 of odd/tasks/commander-link-copy-hotkeys.md: a SINGLE FILE is not a
+ * directory, so LinkListDir() answers NIL for it and the walk above has nothing
+ * to add - the total was 0 and the bar of a one-file DOWNLOAD opened with
+ * "0 / 0 bytes  100 %" while the bytes grew (reported). When the path is not a
+ * directory the total is what the peer reports for that very path, which is the
+ * real size of the file. */
 STATIC FUNCTION HcLinkRemoteBytes( cRel )
-   LOCAL aFiles := {}, aDirs := {}, i, n := 0
+   LOCAL aFiles := {}, aDirs := {}, i, n := 0, aSt
    IF ! HcLinkWalkRemote( cRel, aFiles, aDirs )
+      /* not a listing: it may be ONE file. The STAT is the same question
+       * LinkRemoteSize() asks ("F" plus its size), and it answers NIL for a
+       * directory or for anything the peer cannot ask, so 0 stays 0 there. */
+      aSt := HcLinkRemoteStat( cRel )
+      IF HB_ISARRAY( aSt ) .AND. aSt[ 1 ] == "F" .AND. ;
+         ValType( aSt[ 2 ] ) == "N" .AND. aSt[ 2 ] > 0
+         RETURN aSt[ 2 ]
+      ENDIF
       RETURN 0
    ENDIF
    FOR i := 1 TO Len( aFiles )
@@ -25679,7 +25705,14 @@ RETURN
  * for the FILE in course, so a value that went backwards means another file
  * started and the bar only advances by the difference. Answers .T. to cancel,
  * which is what aborts the transfer (the module then removes its temporary and
- * the destination stays byte identical). */
+ * the destination stays byte identical).
+ *
+ * S5 of odd/tasks/commander-link-copy-hotkeys.md: the per-file <nTotal> that the
+ * transfer reports is ADOPTED when the running total is unknown (0) or has been
+ * overtaken by the bytes already done, so a bar that started without a total
+ * (a peer that would not answer a listing) still ends at the real number
+ * instead of climbing over a "0". It is never lowered, so the bar stays
+ * monotone, and with a known total nothing changes. */
 STATIC FUNCTION HcLinkProgStep( nDone, nTotal )
    LOCAL nAdd
    DEFAULT nTotal TO 0
@@ -25691,6 +25724,11 @@ STATIC FUNCTION HcLinkProgStep( nDone, nTotal )
    ENDIF
    nAdd := nDone - s_nHcLinkPrev
    s_nHcLinkPrev := nDone
+   IF ValType( nTotal ) == "N" .AND. nTotal > 0 .AND. ;
+      ( s_nHcProgTotal <= 0 .OR. s_nHcProgTotal < s_nHcProgDone + nAdd ) .AND. ;
+      nTotal > s_nHcProgTotal
+      s_nHcProgTotal := nTotal
+   ENDIF
    IF nAdd <= 0
       RETURN .F.
    ENDIF
@@ -25908,15 +25946,22 @@ STATIC PROCEDURE HcLinkCopyGet()
    NEXT
    HcProgEnd()
    HcZipSync()
+   /* S4 of odd/tasks/commander-link-copy-hotkeys.md: the REAL reason of the
+    * failure is reported FIRST. Before, HcLinkEnsure() ran before this line,
+    * and when the session had dropped it unlinked the panel and reported its own
+    * generic "the link to host:port was lost.": the transfer error - the one
+    * that says WHAT went wrong - was thrown away and every failed copy looked
+    * the same. A copy that worked leaves cErr empty and reports nothing. */
+   IF Len( cErr ) > 0
+      UiErr( cErr, "Copy" )
+   ENDIF
    /* a cancelled or broken transfer can have dropped the session (a PUT does),
-    * so the link is checked BEFORE the panels are read again */
+    * so the link is checked before the panels are read again; the reconnect
+    * only speaks when it cannot come back, so nothing is reported twice */
    IF ! HcLinkEnsure()
       RETURN
    ENDIF
    HcLinkReload( cFocusName )
-   IF Len( cErr ) > 0
-      UiErr( cErr, "Copy" )
-   ENDIF
 RETURN
 
 /* F5, local -> remote: the proposal is the path the linked panel SHOWS
@@ -26046,6 +26091,12 @@ STATIC PROCEDURE HcLinkCopyPut()
       ENDIF
    NEXT
    HcProgEnd()
+   /* S4 of odd/tasks/commander-link-copy-hotkeys.md: the REAL reason of the
+    * failure is reported FIRST, before the link is asked again (see
+    * HcLinkCopyGet()); a copy that worked reports nothing. */
+   IF Len( cErr ) > 0
+      UiErr( cErr, "Copy" )
+   ENDIF
    /* a cancelled or broken PUT drops the session: the link is opened once more
     * before the panel is read again, and when that fails the panel is unlinked
     * and the user hears about it in ONE message (HcLinkReconnect) */
@@ -26053,9 +26104,6 @@ STATIC PROCEDURE HcLinkCopyPut()
       RETURN
    ENDIF
    HcLinkReload( cFocusName )
-   IF Len( cErr ) > 0
-      UiErr( cErr, "Copy" )
-   ENDIF
 RETURN
 
 /* F6 on a linked panel: a rename can only land INSIDE the remote tree (the other
@@ -27022,14 +27070,173 @@ FUNCTION HcLinkFocusStep( nFoc, nDir, lSlave, lFwOn )
    NEXT
 RETURN nFoc
 
+/* S1 of odd/tasks/commander-link-copy-hotkeys.md: the quick key of every
+ * control of the dialog, marked INSIDE its own label with `~X~` - the
+ * convention of the whole program, and the one the other boxes of this file
+ * already follow (HcAttrBtnLabel(), HcFindBtnLabel()). It is ONE source of
+ * truth: the paint draws the label through UiDrawHot() and the bank checks that
+ * the letter it marks is the letter HcLinkHot() answers for that slot, so a
+ * label and its chord can never drift apart. `Address:` and `Port:` carry one
+ * too, but their chord only MOVES the focus (HcLinkSlotKey() answers 0): a
+ * chord never types into a field. The letters are D M S W T L R C A P - one
+ * per control, none repeated. PURE. */
+FUNCTION HcLinkHotLabel( nSlot )
+   IF ValType( nSlot ) != "N"
+      RETURN ""
+   ENDIF
+   DO CASE
+   CASE Int( nSlot ) == HC_LK_ADDR
+      RETURN "~A~ddress:"
+   CASE Int( nSlot ) == HC_LK_PORT
+      RETURN "~P~ort:"
+   CASE Int( nSlot ) == HC_LK_DISC
+      RETURN "~D~iscover"
+   CASE Int( nSlot ) == HC_LK_MASTER
+      RETURN "~M~aster"
+   CASE Int( nSlot ) == HC_LK_SLAVE
+      RETURN "~S~lave"
+   CASE Int( nSlot ) == HC_LK_DISK
+      RETURN "~W~hole disk"
+   CASE Int( nSlot ) == HC_LK_FOLDER
+      RETURN "~T~his panel's folder"
+   CASE Int( nSlot ) == HC_LK_LINK
+      RETURN "~L~ink"
+   CASE Int( nSlot ) == HC_LK_FWDEL
+      RETURN "~R~emove rule"
+   CASE Int( nSlot ) == HC_LK_CANCEL
+      RETURN "~C~ancel"
+   ENDCASE
+RETURN ""
+
+/* S1: the focus slot the quick letter <cCh> RUNS, or 0 when it runs none. PURE
+ * (no window, no registry), so the headless bank pins it in the block S156.
+ *
+ * <nMode> is the mode of the dialog as the dialog already has it: its `cMode`
+ * ("SLAVE"/"MASTER", any case - what the paint and HcLinkFocusStep() read), a
+ * logical (.T. = Slave) or a number (non-zero = Slave). A letter of a control
+ * that does not EXIST in that mode is refused - `Discover` only exists as the
+ * Master and the two `Export:` radios only as the Slave - which is exactly the
+ * pair of skips HcLinkFocusStep() does, so the chord and the ring cannot
+ * disagree about what is reachable.
+ *
+ * <lFwDel> says whether `Remove rule` is reachable. A DIMMED control does not
+ * answer (S1), and that question is the one of HcFwOwnRules()/HcFwVisName(),
+ * which the dialog already asked once per repaint; a STRING is accepted too and
+ * read as the registry dump, so a caller that has the text does not have to ask
+ * twice. Default: no rule, so the button is dimmed.
+ *
+ * A chord is ONE stroke: a number, NIL, "" and anything longer than one
+ * character answer 0. The letter is case-insensitive. */
+FUNCTION HcLinkHot( cCh, nMode, lFwDel )
+   LOCAL c := "", lSlave, lFw := .F.
+   IF ValType( cCh ) != "C" .OR. Len( cCh ) != 1
+      RETURN 0
+   ENDIF
+   c := Upper( cCh )
+   DO CASE
+   CASE ValType( nMode ) == "L"
+      lSlave := nMode
+   CASE ValType( nMode ) == "N"
+      lSlave := ( nMode != 0 )
+   CASE ValType( nMode ) == "C"
+      lSlave := ( Upper( AllTrim( nMode ) ) == "SLAVE" )
+   OTHERWISE
+      lSlave := .F.
+   ENDCASE
+   DO CASE
+   CASE ValType( lFwDel ) == "L"
+      lFw := lFwDel
+   CASE ValType( lFwDel ) == "C"
+      lFw := Len( HcFwOwnRules( lFwDel ) ) > 0
+   ENDCASE
+   DO CASE
+   CASE c == "A"                       /* Address: focus only, never types  */
+      RETURN HC_LK_ADDR
+   CASE c == "P"                       /* Port: focus only                  */
+      RETURN HC_LK_PORT
+   CASE c == "M"
+      RETURN HC_LK_MASTER
+   CASE c == "S"
+      RETURN HC_LK_SLAVE
+   CASE c == "L"
+      RETURN HC_LK_LINK
+   CASE c == "C"
+      RETURN HC_LK_CANCEL
+   CASE c == "D"                       /* Discover: Master only             */
+      RETURN iif( lSlave, 0, HC_LK_DISC )
+   CASE c == "W"                       /* Export radios: Slave only         */
+      RETURN iif( lSlave, HC_LK_DISK, 0 )
+   CASE c == "T"
+      RETURN iif( lSlave, HC_LK_FOLDER, 0 )
+   CASE c == "R"                       /* Remove rule: only with a rule     */
+      RETURN iif( lFw, HC_LK_FWDEL, 0 )
+   ENDCASE
+RETURN 0
+
+/* S1: the KEY that runs the control of <nSlot>, so a chord travels through the
+ * very `DO CASE` of the keyboard and every action keeps ONE implementation. 0
+ * means "the chord only MOVES the focus" ("Address:" and "Port:": a chord never
+ * types into a field). The radios take Space - which SELECTS the radio with the
+ * focus, it does not toggle - and the buttons take Enter. PURE. */
+FUNCTION HcLinkSlotKey( nSlot )
+   IF ValType( nSlot ) != "N"
+      RETURN 0
+   ENDIF
+   DO CASE
+   CASE Int( nSlot ) == HC_LK_MASTER .OR. Int( nSlot ) == HC_LK_SLAVE .OR. ;
+        Int( nSlot ) == HC_LK_DISK .OR. Int( nSlot ) == HC_LK_FOLDER
+      RETURN K_SPACE
+   CASE Int( nSlot ) == HC_LK_DISC .OR. Int( nSlot ) == HC_LK_LINK .OR. ;
+        Int( nSlot ) == HC_LK_FWDEL .OR. Int( nSlot ) == HC_LK_CANCEL
+      RETURN K_ENTER
+   ENDCASE
+RETURN 0
+
+/* S2: Ctrl+S runs `Link`, with exactly the same effect as Enter on that button,
+ * and it is refused with ALT down. Same MEASURED shape as HcSaveKey() and
+ * HcAttrBtnHot() (AGENTS traps 58/71): on this driver a Ctrl+<letter> arrives
+ * as the KEY CODE 19 - which is also K_LEFT, so only the CTRL bit tells them
+ * apart - or as the bare letter with the CTRL bit (another driver). ALT
+ * disqualifies it because in a Spanish keyboard AltGr IS Ctrl+Alt (AGENTS trap
+ * 38), and a plain Left never links anything because it has no CTRL. PURE. */
+FUNCTION HcLinkActKey( nKey, nShift )
+   LOCAL lAlt := .F., lCtl := .F.
+   IF ValType( nKey ) != "N"
+      RETURN .F.
+   ENDIF
+   IF ValType( nShift ) == "N"
+      lAlt := hb_BitAnd( nShift, HB_GTI_KBD_ALT ) != 0
+      lCtl := hb_BitAnd( nShift, HB_GTI_KBD_CTRL ) != 0
+   ENDIF
+   IF lAlt .OR. ! lCtl
+      RETURN .F.
+   ENDIF
+   IF nKey == K_CTRL_S                /* == K_LEFT (19) with CTRL held */
+      RETURN .T.
+   ENDIF
+   IF nKey < 32 .OR. nKey > 126
+      RETURN .F.
+   ENDIF
+RETURN Upper( Chr( nKey ) ) == "S"
+
 /* one radio of the `Mode` column. It registers its span in the shared control
  * table while it is painted, so the click and the paint cannot disagree
- * (AGENTS.md section 6). */
+ * (AGENTS.md section 6).
+ *
+ * S1: the label carries its quick key marked (`~M~aster`, `~W~hole disk`), so it
+ * is laid down by UiDrawHot() INSIDE the control - the letter stays visible in
+ * both states and the focus is still ONE colour (only the letter changes pair,
+ * the convention of HcAttrButton()). The background is painted first because
+ * UiDrawHot() only SAYs text. The registered width is the one of the label
+ * WITHOUT the marks, so the geometry and the click rectangle do not move. */
 STATIC PROCEDURE HcLinkRadio( nRow, nCol, cLabel, lChecked, lFocus, cKind )
    LOCAL c := iif( lChecked, "(o) ", "( ) " ) + cLabel
-   SetColor( iif( lFocus, UI_C_LISTSEL, UI_C_BOX ) )
-   @ nRow, nCol SAY c
-   HcSyncCtlAdd( nRow, nCol, Len( c ), "LNK", cKind )
+   LOCAL cPlain := StrTran( c, "~", "" )
+   LOCAL cColor := iif( lFocus, UI_C_LISTSEL, UI_C_BOX )
+   SetColor( cColor )
+   @ nRow, nCol SAY Space( Len( cPlain ) )
+   UiDrawHot( nRow, nCol, c, cColor, iif( lFocus, UI_C_HOTSEL, UI_C_HOT ) )
+   HcSyncCtlAdd( nRow, nCol, Len( cPlain ), "LNK", cKind )
    SetColor( UI_C_BOX )
 RETURN
 
@@ -27040,17 +27247,30 @@ RETURN
  * The focused button uses the SAME yellow as the fields and the radios, so there
  * is exactly one "you are here" colour in the dialog; the unfocused one is the
  * white-on-dark-grey of UiConfirmBtn(), because the brown of UI_C_BOXSEL read as
- * a second selection (reported: the whole form looked shaded). */
+ * a second selection (reported: the whole form looked shaded).
+ *
+ * S1: <cLabel> carries its quick key marked (`~L~ink`, `~R~emove rule`,
+ * `~C~ancel`) and it is painted by UiDrawHot() INSIDE the label, exactly like
+ * HcAttrButton(): UI_C_HOTSEL over the focused yellow and UI_C_HOTON over the
+ * unfocused dark grey, and the dimmed one in UI_C_BOXDIM (the pair the dimmed
+ * menu rows already use). No new colour define. The registered width is the one
+ * of the label WITHOUT the marks. */
 STATIC PROCEDURE HcLinkButton( nRow, nCol, cLabel, lFocus, cKind )
    LOCAL c := "[ " + cLabel + " ]"
+   LOCAL cPlain := StrTran( c, "~", "" )
+   LOCAL cColor, cHot
    IF Len( cKind ) == 0
-      SetColor( UI_C_BOXDIM )
+      cColor := UI_C_BOXDIM
+      cHot   := UI_C_BOXDIM
    ELSE
-      SetColor( iif( lFocus, UI_C_LISTSEL, UI_C_MENUKEY ) )
+      cColor := iif( lFocus, UI_C_LISTSEL, UI_C_MENUKEY )
+      cHot   := iif( lFocus, UI_C_HOTSEL, UI_C_HOTON )
    ENDIF
-   @ nRow, nCol SAY c
+   SetColor( cColor )
+   @ nRow, nCol SAY Space( Len( cPlain ) )
+   UiDrawHot( nRow, nCol, c, cColor, cHot )
    IF Len( cKind ) > 0
-      HcSyncCtlAdd( nRow, nCol, Len( c ), "LNK", cKind )
+      HcSyncCtlAdd( nRow, nCol, Len( cPlain ), "LNK", cKind )
    ENDIF
    SetColor( UI_C_BOX )
 RETURN
@@ -27073,7 +27293,10 @@ STATIC PROCEDURE HcLinkPaint( nT, nL, nR, nB, cAddr, cPort, cMode, nFoc, lWhole,
    SetColor( UI_C_MENUBAR )
    @ nT + HC_LK_R_HDR, nL + 2 SAY PadR( "Connection", 30 )
    SetColor( UI_C_BOX )
-   @ nT + HC_LK_R_ADDR, nL + aC[ 1 ] SAY "Address:"
+   /* S1: this label carries its quick key too (`~A~ddress:`), but its chord only
+    * moves the focus here (HcLinkSlotKey() answers 0): a chord never types. */
+   UiDrawHot( nT + HC_LK_R_ADDR, nL + aC[ 1 ], HcLinkHotLabel( HC_LK_ADDR ), ;
+              UI_C_BOX, UI_C_HOT )
    /* the focus of a field is the SAME yellow as the focus of a radio or a button
     * (UI_C_LISTSEL, the "you are here" colour of the whole program, and the one
     * the browser uses for the cell being edited). Before, the focused field was
@@ -27086,7 +27309,7 @@ STATIC PROCEDURE HcLinkPaint( nT, nL, nR, nB, cAddr, cPort, cMode, nFoc, lWhole,
    /* S4/S7: `Discover` only makes sense while this machine is the MASTER. In
     * Slave mode it is painted disabled (dimmed) and it is NOT registered in the
     * control table, so neither the mouse nor the focus order can reach it. */
-   HcLinkButton( nT + HC_LK_R_DISC, nL + 2, "Discover", nFoc == HC_LK_DISC, ;
+   HcLinkButton( nT + HC_LK_R_DISC, nL + 2, HcLinkHotLabel( HC_LK_DISC ), nFoc == HC_LK_DISC, ;
                  iif( lSlave, "", "DISC" ) )
    /* S14: what this Slave EXPORTS. `Whole disk` is the default, so the Master
     * may navigate the entire filesystem of this machine; `This panel's folder`
@@ -27094,20 +27317,23 @@ STATIC PROCEDURE HcLinkPaint( nT, nL, nR, nB, cAddr, cPort, cMode, nFoc, lWhole,
     * Master mode these two mean nothing, so they are dimmed and unregistered. */
    SetColor( iif( lSlave, UI_C_MENUBAR, UI_C_BOXDIM ) )
    @ nT + HC_LK_R_EXP, nL + 2 SAY PadR( "Export", 30 )
-   HcLinkRadio( nT + HC_LK_R_EXPD, nL + 2, "Whole disk", lWhole, nFoc == HC_LK_DISK, ;
-                iif( lSlave, "EXPDISK", "" ) )
-   HcLinkRadio( nT + HC_LK_R_EXPF, nL + 2, "This panel's folder", ! lWhole, ;
+   HcLinkRadio( nT + HC_LK_R_EXPD, nL + 2, HcLinkHotLabel( HC_LK_DISK ), lWhole, ;
+                nFoc == HC_LK_DISK, iif( lSlave, "EXPDISK", "" ) )
+   HcLinkRadio( nT + HC_LK_R_EXPF, nL + 2, HcLinkHotLabel( HC_LK_FOLDER ), ! lWhole, ;
                 nFoc == HC_LK_FOLDER, iif( lSlave, "EXPDIR", "" ) )
    /* right column: the mode (S1, S8, S9) */
    SetColor( UI_C_MENUBAR )
    @ nT + HC_LK_R_HDR, nL + nMode SAY PadR( "Mode", 20 )
-   HcLinkRadio( nT + HC_LK_R_ADDR, nL + nMode, "Master", ! lSlave, nFoc == HC_LK_MASTER, "MASTER" )
-   HcLinkRadio( nT + HC_LK_R_DISC, nL + nMode, "Slave", lSlave, nFoc == HC_LK_SLAVE, "SLAVE" )
+   HcLinkRadio( nT + HC_LK_R_ADDR, nL + nMode, HcLinkHotLabel( HC_LK_MASTER ), ;
+                ! lSlave, nFoc == HC_LK_MASTER, "MASTER" )
+   HcLinkRadio( nT + HC_LK_R_DISC, nL + nMode, HcLinkHotLabel( HC_LK_SLAVE ), ;
+                lSlave, nFoc == HC_LK_SLAVE, "SLAVE" )
    /* S8: the port lives on the SAME row as the address, to its RIGHT (user
     * request), and is visible and editable in BOTH modes so the discovery of the
     * Master and the listener of the Slave cannot disagree. */
    SetColor( UI_C_BOX )
-   @ nT + HC_LK_R_ADDR, nL + nPortL SAY "Port:"
+   UiDrawHot( nT + HC_LK_R_ADDR, nL + nPortL, HcLinkHotLabel( HC_LK_PORT ), ;
+              UI_C_BOX, UI_C_HOT )
    SetColor( iif( nFoc == HC_LK_PORT, UI_C_LISTSEL, UI_C_DLGFIELD ) )
    @ nT + HC_LK_R_ADDR, nL + nPortF SAY PadR( Left( cPort, 7 ), 7 )
    HcSyncCtlAdd( nT + HC_LK_R_ADDR, nL + nPortL, 12, "LNK", "PORT" )
@@ -27119,13 +27345,20 @@ STATIC PROCEDURE HcLinkPaint( nT, nL, nR, nB, cAddr, cPort, cMode, nFoc, lWhole,
     * unregistered, so neither the mouse nor the focus order reaches it - while
     * this machine has no rule of ours to remove, exactly like `Discover` in
     * Slave mode. */
-   HcLinkButton( nT + HC_LK_R_BTN1, nL + 2, "Link",   nFoc == HC_LK_LINK,   "LINK" )
-   HcLinkButton( nT + HC_LK_R_BTN2, nL + 2, "Remove rule", nFoc == HC_LK_FWDEL, ;
-                 iif( lFwOn, "FWDEL", "" ) )
-   HcLinkButton( nT + HC_LK_R_BTN3, nL + 2, "Cancel", nFoc == HC_LK_CANCEL, "CANCEL" )
+   HcLinkButton( nT + HC_LK_R_BTN1, nL + 2, HcLinkHotLabel( HC_LK_LINK ), ;
+                 nFoc == HC_LK_LINK, "LINK" )
+   HcLinkButton( nT + HC_LK_R_BTN2, nL + 2, HcLinkHotLabel( HC_LK_FWDEL ), ;
+                 nFoc == HC_LK_FWDEL, iif( lFwOn, "FWDEL", "" ) )
+   HcLinkButton( nT + HC_LK_R_BTN3, nL + 2, HcLinkHotLabel( HC_LK_CANCEL ), ;
+                 nFoc == HC_LK_CANCEL, "CANCEL" )
    nCol := HcHintKey( nT + HC_LK_R_HINT, nL + 2, "Tab", "Next" )
    nCol := HcHintKey( nT + HC_LK_R_HINT, nCol, "Enter", "Do" )
+   nCol := HcHintKey( nT + HC_LK_R_HINT, nCol, "Ctrl-S", "Link" )
    nCol := HcHintKey( nT + HC_LK_R_HINT, nCol, "Esc", "Cancel" )
+   /* S1: the chords are announced on their own row - there is no room for them
+    * next to the five above - chained by the same helper, so nothing overlaps
+    * whatever the width of the labels is (the lesson of the hex viewer). */
+   nCol := HcHintKey( nT + HC_LK_R_HINT2, nL + 2, "Alt", "Quick key of each control" )
    SetColor( UI_C_HINT )
    /* the sentence has to describe what the two fields DO: `Address` is the host
     * and `Port` the port (Discover fills both). Before it said "host:port of the
@@ -27208,6 +27441,11 @@ STATIC PROCEDURE HcLinkDialog()
    LOCAL nFoc := HC_LK_ADDR, lPaint := .T., lDone := .F., lSlave, nKey
    LOCAL nT, nL, nR, nB, cSave, cOldCur, aCtl, cKind, xDummy, nAw
    LOCAL cErr, aAddr, aOpen, nPort, cRoot, aP, lWhole := s_lHcLinkExportDisk
+   /* S1/S2: the modifier state of the pass, what the Alt ring of the window hook
+    * recorded, the letter of the chord, the slot it names, the chord that a
+    * field editor closed on and the flag that says a chord was consumed (a
+    * chord owns its pass: it must not be read as a click of the box). */
+   LOCAL nShift, cRing, cHot, nSlot, cChord, lChord, lNew
    /* S5 of commander-cleanup.md: is there a rule of OURS to remove? It is asked
     * ONCE here and again after each removal, never on every repaint: the
     * registry read is cheap but a full redraw happens on every arrow. */
@@ -27221,6 +27459,10 @@ STATIC PROCEDURE HcLinkDialog()
    nL := UiFitCol( UiCenterCol( nR ), nR + 1 )
    nAw := HcLinkAddrW( nR )
    lFwOwn := Len( HcFwOwnRules( HcFwRegRead( HC_FW_KEY_RULES ) ) ) > 0
+   /* S1: an Alt+<letter> recorded BEFORE the box opened belongs to nobody (it is
+    * the chord of the panel behind), the same flush HcFindDlg() and
+    * HcAttrDialog() do. */
+   HcAltHookFlush()
    cOldCur := SetCursor( 0 )
    cSave := SaveScreen( nT, nL, nT + nB + 1, Min( nL + nR + 1, MaxCol() ) )
    DO WHILE ! lDone
@@ -27235,6 +27477,19 @@ STATIC PROCEDURE HcLinkDialog()
          lPaint := .F.
       ENDIF
       nKey := Inkey( 0.05 )
+      /* S1/S2: the modifier state of that very key, read IMMEDIATELY after
+       * Inkey() (this driver answers the LIVE state, AGENTS trap 37) */
+      nShift := HcShiftState()
+      /* S1: and the letters typed with ALT come from the ring of the window hook
+       * FIRST - inside a modal this driver can SWALLOW the letter from Inkey()
+       * (AGENTS trap 61) - so what the ring recorded WINS and stands in for the
+       * key with the ALT bit it was typed with. */
+      lChord := .F.
+      cRing  := HcHookDrain()
+      IF Len( cRing ) > 0
+         nKey   := Asc( Left( cRing, 1 ) )
+         nShift := HB_GTI_KBD_ALT
+      ENDIF
       /* S9: the Slave is served from HERE too. This dialog is a loop of its
        * own, and `Link` in Slave mode leaves it OPEN (it is the only way to
        * read the `Local:` line). Without this call the listener and the UDP
@@ -27242,12 +27497,43 @@ STATIC PROCEDURE HcLinkDialog()
        * other machine's `Discover` says there is no slave - which is exactly
        * what was reported. */
       HcLinkServe()
+      /* S1: the QUICK KEY of a control - Alt+<letter> - runs it from ANY stop of
+       * the ring, and it is dispatched on a pass where Inkey() answered 0 too,
+       * because the ring above is the only source then. It becomes the very key
+       * the CASE below already understands (HcLinkSlotKey()), so every action
+       * keeps ONE implementation and the chord cannot diverge from the
+       * keyboard. For `Address:`/`Port:` the answer is 0: the chord only MOVES
+       * the focus, it never types into a field - and a letter nobody owns types
+       * nothing either. */
+      cHot := HcAltLetter( nKey, nShift )
+      IF Len( cHot ) > 0
+         lChord := .T.
+         nSlot  := HcLinkHot( cHot, cMode, lFwOwn )
+         IF nSlot == 0
+            nKey := 0
+         ELSE
+            nFoc  := nSlot
+            nKey  := HcLinkSlotKey( nSlot )
+            lPaint := .T.
+         ENDIF
+      ENDIF
+      /* S2: Ctrl+S is `Link`. It arrives as the code 19 of K_LEFT with the CTRL
+       * bit (measured, AGENTS trap 71), so HcLinkActKey() is what tells it from
+       * a plain Left; and it never fires on a pass the ring already owned. */
+      IF HcLinkActKey( nKey, nShift ) .AND. ! lChord
+         nFoc  := HC_LK_LINK
+         nKey  := K_ENTER               /* the CASE below links, nothing else */
+         lChord := .T.
+         lPaint := .T.
+      ENDIF
       /* right-click-esc (S1/S2/S7): a plain right click cancels the dialog and
        * stops the Slave, exactly as Esc does in this screen */
-      IF nKey == 0 .AND. HcMouseRightClick()
+      IF nKey == 0 .AND. ! lChord .AND. HcMouseRightClick()
          nKey := K_ESC
       ENDIF
-      IF nKey == 0
+      /* S1: the mouse is read only when there is neither a key nor a chord: a
+       * chord that only moved the focus must not be turned into a click */
+      IF nKey == 0 .AND. ! lChord
          aCtl   := HcSyncCtlAt( HcMouseClickRow(), HcMouseClickCol() )
          xDummy := HcMouseClickDbl()  /* read once: it must not leak */
          xDummy := HcMouseWheel()     /* nothing to scroll, but consumed */
@@ -27309,6 +27595,50 @@ STATIC PROCEDURE HcLinkDialog()
          LOOP
       ENDIF
 
+      /* S1: `Address:` and `Port:` are edited by their own editor, and a chord
+       * typed INSIDE it closes it and is served HERE: UiAltChord() consumes it
+       * and the Alt ring is flushed, so a letter typed in the field can neither
+       * be lost nor fire a second time (the pattern of HcZipDialog() and
+       * HcFindDlg()). The editor owns the pass - what it decided is applied and
+       * the pass ends with a LOOP - UNLESS the chord names a control: then the
+       * very key that control understands falls through to the DO CASE below. */
+      IF ( nFoc == HC_LK_ADDR .OR. nFoc == HC_LK_PORT ) .AND. nKey == K_ENTER
+         IF nFoc == HC_LK_ADDR
+            /* the editor uses the same yellow as the focused field, so entering
+             * the field does not change its look under the user's hands */
+            cAddr := UiLineEdit( nT + HC_LK_R_ADDR, nL + HcLinkCols( nR )[ 2 ], ;
+                                 HcLinkAddrW( nR ), cAddr, .F., UI_C_LISTSEL )
+         ELSE
+            cPort := UiLineEdit( nT + HC_LK_R_ADDR, nL + HcLinkCols( nR )[ 5 ], 7, ;
+                                 cPort, .T., UI_C_LISTSEL )
+         ENDIF
+         cChord := UiAltChord()
+         HcAltHookFlush()
+         IF LastKey() == K_ESC
+            lDone := .T.
+         ENDIF
+         /* S1: leaving `Address:` hands the focus to the NEXT control of the
+          * ring - asked to HcLinkFocusStep(), mode skips included - so a single
+          * source of truth decides where it goes (it used to be the constant
+          * `Discover`, which in Slave mode is dimmed and skipped). */
+         IF nFoc == HC_LK_ADDR
+            nFoc := HcLinkFocusStep( HC_LK_ADDR, 1, lSlave, lFwOwn )
+         ENDIF
+         lPaint := .T.
+         IF lDone
+            EXIT
+         ENDIF
+         nSlot := HcLinkHot( cChord, cMode, lFwOwn )
+         IF nSlot == 0
+            LOOP                      /* the field closed: repaint and read on */
+         ENDIF
+         nFoc := nSlot
+         nKey := HcLinkSlotKey( nSlot )
+         IF nKey == 0
+            LOOP                      /* a field: only the focus moved */
+         ENDIF
+      ENDIF
+
       DO CASE
       CASE nKey == K_ESC
          lDone := .T.
@@ -27320,35 +27650,30 @@ STATIC PROCEDURE HcLinkDialog()
          lPaint := .T.
       CASE ( nFoc == HC_LK_MASTER .OR. nFoc == HC_LK_SLAVE ) .AND. ;
            ( nKey == K_SPACE .OR. nKey == K_LEFT .OR. nKey == K_RIGHT )
-         IF lSlave
-            HcLinkSlaveStop()
-            cMode := "MASTER"
-            nFoc := HC_LK_MASTER
-         ELSE
-            cMode := "SLAVE"
-            nFoc := HC_LK_SLAVE
+         /* S1: Space SELECTS the radio that has the focus - it does not toggle,
+          * because a radio group has ONE answer and the chords `Alt-M`/`Alt-S`
+          * arrive here as the very Space (HcLinkSlotKey()), so a chord on the
+          * radio that is already set changes nothing. The arrows move to the
+          * other radio, which is what they always did. The `Export:` pair below
+          * has always worked this way. */
+         lNew := ( nFoc == HC_LK_SLAVE )
+         IF nKey == K_LEFT .OR. nKey == K_RIGHT
+            lNew := ! lSlave
+         ENDIF
+         IF lNew != lSlave
+            IF lNew
+               cMode := "SLAVE"
+            ELSE
+               HcLinkSlaveStop()   /* S9: leaving Slave mode closes it */
+               cMode := "MASTER"
+            ENDIF
+            nFoc := iif( lNew, HC_LK_SLAVE, HC_LK_MASTER )
          ENDIF
          lPaint := .T.
-      CASE nFoc == HC_LK_ADDR .AND. nKey == K_ENTER
-         /* the editor uses the same yellow as the focused field, so entering the
-          * field does not change its look under the user's hands */
-         cAddr := UiLineEdit( nT + HC_LK_R_ADDR, nL + HcLinkCols( nR )[ 2 ], ;
-                              HcLinkAddrW( nR ), cAddr, .F., UI_C_LISTSEL )
-         IF LastKey() == K_ESC
-            lDone := .T.
-         ENDIF
-         nFoc := HC_LK_DISC
-         lPaint := .T.
-      CASE nFoc == HC_LK_PORT .AND. nKey == K_ENTER
-         cPort := UiLineEdit( nT + HC_LK_R_ADDR, nL + HcLinkCols( nR )[ 5 ], 7, cPort, .T., UI_C_LISTSEL )
-         IF LastKey() == K_ESC
-            lDone := .T.
-         ENDIF
-         lPaint := .T.
-      /* S14: the two `Export:` radios of the Slave. Space and the arrows toggle
-       * them, exactly like the radios of the `Mode` column. In Master mode the
-       * pair is dimmed, unregistered and skipped by the focus order, so these
-       * cases cannot be reached then. */
+      /* S14: the two `Export:` radios of the Slave. Space SELECTS the one with
+       * the focus and the arrows toggle, exactly like the radios of the `Mode`
+       * column above. In Master mode the pair is dimmed, unregistered and
+       * skipped by the focus order, so these cases cannot be reached then. */
       CASE ( nFoc == HC_LK_DISK .OR. nFoc == HC_LK_FOLDER ) .AND. ;
            ( nKey == K_SPACE .OR. nKey == K_LEFT .OR. nKey == K_RIGHT )
          lWhole := ( nFoc == HC_LK_DISK )

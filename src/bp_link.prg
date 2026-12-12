@@ -1509,7 +1509,14 @@ RETURN aSt[ 2 ]
  * <bProgress> is {| nDone, nTotal | } or NIL and is called after each chunk: it
  * answers .T. to cancel. Answers { lOk, nBytes } and sets <cErr> ("cancelled"
  * on a cancel). A cancelled download keeps the session: after a GET the Slave
- * holds nothing. */
+ * holds nothing.
+ *
+ * S3 of odd/tasks/commander-link-copy-hotkeys.md: <nMs> is an IDLE timeout,
+ * not the budget of the whole transfer. Every chunk that arrives RENEWS the
+ * deadline, so a file that takes longer than the budget in total but keeps
+ * making progress can never end with "timeout" after every byte was already
+ * transferred - which is exactly what the user reported ("van corriendo los
+ * bytes de copiado pero cuando llega al final dice que no se pudo"). */
 FUNCTION LinkRemoteGet( hSock, cRelPath, cLocalFile, bProgress, nMs, cErr )
    LOCAL aSt, nTotal, nDone := 0, nHandle, cTmp, aReply, cBody, nWant, nDead
    DEFAULT nMs TO LINK_TIMEOUT_DEF
@@ -1561,16 +1568,15 @@ FUNCTION LinkRemoteGet( hSock, cRelPath, cLocalFile, bProgress, nMs, cErr )
          RETURN { .F., nDone }
       ENDIF
       nDone += Len( cBody )
+      /* S3: the chunk is on disk, so the transfer is ALIVE: the idle deadline
+       * starts over here. There is no post-chunk look at the clock any more:
+       * with the deadline renewed it could only fire right after the last
+       * chunk, i.e. it would throw away a file that arrived whole. */
+      nDead := hb_MilliSeconds() + LinkBudget( nMs )
       IF LinkCancelled( bProgress, nDone, nTotal )
          FClose( nHandle )
          hb_vfErase( cTmp )
          cErr := "cancelled"
-         RETURN { .F., nDone }
-      ENDIF
-      IF hb_MilliSeconds() >= nDead
-         FClose( nHandle )
-         hb_vfErase( cTmp )
-         cErr := "timeout"
          RETURN { .F., nDone }
       ENDIF
    ENDDO
@@ -1593,6 +1599,8 @@ RETURN { .T., nDone }
  * 64 KB chunks (LINK_CHUNK). Same cancellation and error contract as
  * LinkRemoteGet(), and the same atomic write on the far side (S10: the Slave
  * writes <dest>.$$$ and only replaces the destination at the end).
+ * S3 of odd/tasks/commander-link-copy-hotkeys.md: <nMs> is an IDLE timeout of
+ * the stream, renewed with every chunk that goes out (see LinkRemoteGet()).
  * There is no CANCEL verb, so a cancel DROPS THE SESSION: that is what makes
  * the Slave abort the PUT and remove its temporary, and it is the only way an
  * interrupted upload can leave the destination untouched. A failure in the
@@ -1640,16 +1648,16 @@ FUNCTION LinkRemotePut( hSock, cLocalFile, cRelDest, bProgress, nMs, cErr )
             RETURN { .F., nDone }
          ENDIF
          nDone += nRead
+         /* S3: the chunk went out, so the stream is ALIVE: the idle deadline
+          * starts over, and the final command and the final OK below are
+          * awaited with the renewed one (before, they were awaited with 0 ms
+          * left and the Slave answered "no answer" over a file it had already
+          * renamed into place). */
+         nDead := hb_MilliSeconds() + LinkBudget( nMs )
          IF LinkCancelled( bProgress, nDone, nSize )
             FClose( nHandle )
             LinkClose( hSock )
             cErr := "cancelled"
-            RETURN { .F., nDone }
-         ENDIF
-         IF hb_MilliSeconds() >= nDead
-            FClose( nHandle )
-            LinkClose( hSock )
-            cErr := "timeout"
             RETURN { .F., nDone }
          ENDIF
       ENDDO

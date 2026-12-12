@@ -44,6 +44,11 @@ STATIC s_lProgEsc   := .F.
 /* tick of the last repaint of the progress box: the throttle of UiProgUpdate()
  * - see PROG_REFRESH_MS */
 STATIC s_nProgMs    := 0
+/* cursor state saved by UiProgBegin(): the bar stays on screen while the
+ * operation runs, so UiPaintBegin()/UiPaintEnd() alone only hide the caret
+ * while they paint and it is left blinking at the end of the last line written
+ * (the text row, near the right margin). Same recipe as UiMsg()/UiConfirm(). */
+STATIC s_nProgCur   := NIL
 /* Click source of the modals of this module: a block {|| { row, column } } that
  * answers NIL when there was no click. hwbro.prg installs the one that reads
  * the window hook of bp_win32.c; with no hook - every headless bank, and any
@@ -4348,6 +4353,12 @@ RETURN { PROG_T, PROG_L, PROG_B, PROG_R }
 
 FUNCTION UiProgBegin( cTitle, nTotal, lCancel )
    DEFAULT cTitle TO "", nTotal TO 0, lCancel TO .T.
+   /* hide the caret BEFORE the first painting block, so the block saves and
+    * restores it already hidden (UiProgEnd() brings it back). A nested Begin
+    * keeps the state the outer one saved. */
+   IF ! s_lProgOn
+      s_nProgCur := SetCursor( 0 )
+   ENDIF
    s_nProgTotal := Max( 0, nTotal )
    s_nProgPct   := -1
    s_cProgText  := ""
@@ -4424,11 +4435,17 @@ FUNCTION UiProgUpdate( nDone, nTotal, cText )
 RETURN s_lProgEsc
 
 FUNCTION UiProgEnd()
+   LOCAL nCur := s_nProgCur
    s_lProgOn    := .F.
    s_nProgPct   := -1
    s_cProgText  := ""
    s_lProgEsc   := .F.
    s_nProgMs    := 0
+   s_nProgCur   := NIL
+   /* give the caret back: the box is gone and the screen behind it decides */
+   IF nCur != NIL
+      SetCursor( nCur )
+   ENDIF
 RETURN NIL
 
 /* Progress box WITHOUT a known total: for processes the engine does not report
